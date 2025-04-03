@@ -617,7 +617,8 @@ class UnifiedInterface(QMainWindow):
 
     def detect_plots_from_heatmap(self):
         """
-        Detect plots using peak detection and DBSCAN clustering to ensure one point per plot
+        Adaptive grid detection that analyzes actual data structure
+        to determine grid pattern without pre-defined assumptions.
         """
         if self.points is None:
             self.statusBar().showMessage("Please load an STL file first")
@@ -632,204 +633,279 @@ class UnifiedInterface(QMainWindow):
             # Extract coordinates
             x, y, z = self.points[:, 0], self.points[:, 1], self.points[:, 2]
             
+            # Find the z range
+            z_min = np.min(z)
+            z_max = np.max(z)
+            z_range = z_max - z_min
+            
+            # Progress update
+            self.progress_bar.setValue(10)
+            
             # Create a high-resolution grid
-            grid_size = 600
+            grid_size = 800  # Higher resolution for better detection
             x_grid = np.linspace(x.min(), x.max(), grid_size)
             y_grid = np.linspace(y.min(), y.max(), grid_size)
             self.x_grid = x_grid
             self.y_grid = y_grid
-            z_grid = np.zeros((grid_size, grid_size))
             
-            self.progress_bar.setValue(10)
+            # Create grid and interpolate Z values
+            xx, yy = np.meshgrid(x_grid, y_grid)
             
-            # Fill grid with max z-values
-            for i in range(len(x)):
-                x_idx = np.clip(np.searchsorted(x_grid, x[i]) - 1, 0, grid_size - 1)
-                y_idx = np.clip(np.searchsorted(y_grid, y[i]) - 1, 0, grid_size - 1)
-                z_grid[x_idx, y_idx] = max(z_grid[x_idx, y_idx], z[i])
+            # Populate the grid with Z values using nearest-neighbor interpolation
+            from scipy.interpolate import griddata
+            points_xy = np.column_stack((x, y))
+            z_grid = griddata(points_xy, z, (xx, yy), method='nearest')
             
+            # Progress update
             self.progress_bar.setValue(20)
             
-            # Apply light smoothing to reduce noise
-            z_smoothed = gaussian_filter(z_grid, sigma=1.0)
+            # Apply a Gaussian filter to smooth the data
+            from scipy.ndimage import gaussian_filter
+            z_smooth = gaussian_filter(z_grid, sigma=1.0)
             
-            # Normalize z values for visualization and processing
-            z_min = np.min(z_smoothed)
-            z_max = np.max(z_smoothed)
-            z_normalized = (z_smoothed - z_min) / (z_max - z_min)
+            # Apply thresholding to highlight the grid structure
+            # First, analyze the histogram to find appropriate threshold values
+            from skimage.filters import threshold_otsu
             
+            # Normalize the height data for better thresholding
+            z_norm = (z_smooth - np.min(z_smooth)) / (np.max(z_smooth) - np.min(z_smooth))
+            
+            # Try to automatically determine if grid is light on dark or dark on light
+            # by analyzing histogram
+            hist, bin_edges = np.histogram(z_norm.flatten(), bins=100)
+            
+            # Check if we have a bimodal distribution (grid pattern)
+            if len(hist) > 20:
+                # Find the two highest peaks in the histogram
+                peak1_idx = np.argmax(hist)
+                hist_copy = hist.copy()
+                hist_copy[max(0, peak1_idx-5):min(len(hist_copy), peak1_idx+5)] = 0
+                peak2_idx = np.argmax(hist_copy)
+                
+                # Determine which is the grid (typically the larger area)
+                if hist[peak1_idx] > hist[peak2_idx]:
+                    grid_is_light = bin_edges[peak1_idx] > 0.5
+                else:
+                    grid_is_light = bin_edges[peak2_idx] > 0.5
+            else:
+                # Default assumption: grid lines are lighter than background
+                grid_is_light = True
+            
+            # Apply Otsu thresholding
+            threshold = threshold_otsu(z_norm)
+            
+            # Create binary image where grid lines are True
+            if grid_is_light:
+                binary_grid_lines = z_norm > threshold
+            else:
+                binary_grid_lines = z_norm < threshold
+                
+            # Progress update
             self.progress_bar.setValue(30)
             
-            # Find local maxima (peaks) in the height map
-            from scipy.ndimage import maximum_filter
-            from scipy.ndimage import label as scipy_label
+            # Clean up the binary image
+            from scipy.ndimage import binary_opening, binary_closing
             
-            # Find local maxima using a maximum filter
-            local_max = z_normalized == maximum_filter(z_normalized, size=5)
+            # Apply morphological operations to clean up noise
+            binary_clean = binary_opening(binary_grid_lines, iterations=1)
+            binary_clean = binary_closing(binary_clean, iterations=1)
             
-            # Apply a height threshold to focus only on the tallest peaks
-            height_threshold = 0.9  # Only consider peaks above 90% of max height
-            peak_mask = local_max & (z_normalized > height_threshold)
+            # Create row and column profiles
+            row_profile = np.sum(binary_clean, axis=1)
+            col_profile = np.sum(binary_clean, axis=0)
             
-            # Label the peaks
-            labels, num_peaks = scipy_label(peak_mask)
+            # Apply Gaussian smoothing to profiles
+            from scipy.ndimage import gaussian_filter1d
+            row_profile_smooth = gaussian_filter1d(row_profile, sigma=3)
+            col_profile_smooth = gaussian_filter1d(col_profile, sigma=3)
             
-            # Extract peak coordinates
-            peak_coords = []
+            # Progress update
+            self.progress_bar.setValue(40)
             
-            for i in range(1, num_peaks + 1):
-                peak_pixels = np.where(labels == i)
-                if len(peak_pixels[0]) > 0:
-                    # Get the pixel with maximum height within this peak region
-                    max_idx = np.argmax(z_normalized[peak_pixels])
-                    px, py = peak_pixels[0][max_idx], peak_pixels[1][max_idx]
+            # Function to find grid lines with adaptive parameters
+            from scipy.signal import find_peaks
+            
+            def find_adaptive_grid_lines(profile):
+                """Find grid lines in a profile with adaptive parameters"""
+                # Try different prominence values to get a reasonable number of peaks
+                for prominence_factor in [0.3, 0.2, 0.15, 0.1, 0.05, 0.02]:
+                    prominence = prominence_factor * np.max(profile)
+                    peaks, properties = find_peaks(profile, prominence=prominence)
                     
-                    # Convert to physical coordinates
-                    x_pos = x_grid[px]
-                    y_pos = y_grid[py]
-                    peak_coords.append((x_pos, y_pos))
+                    # For grid detection, we expect at least 5 lines
+                    if len(peaks) >= 5:
+                        # Check if peaks have regular spacing
+                        peak_diffs = np.diff(peaks)
+                        
+                        # If the spacing is mostly regular, we've found our grid
+                        if np.std(peak_diffs) / np.mean(peak_diffs) < 0.2:
+                            return peaks
+                            
+                # If no good peaks found, try different distance parameter
+                # Estimate line count based on profile length
+                estimated_line_count = max(5, int(len(profile) / 50))
+                min_distance = len(profile) // (estimated_line_count * 2)
+                
+                peaks, _ = find_peaks(profile, distance=min_distance)
+                
+                # If still insufficient results, use a height threshold
+                if len(peaks) < 5:
+                    height_threshold = np.percentile(profile, 75)
+                    peaks, _ = find_peaks(profile, height=height_threshold)
+                    
+                return peaks
             
+            # Find row and column grid lines
+            row_peaks = find_adaptive_grid_lines(row_profile_smooth)
+            col_peaks = find_adaptive_grid_lines(col_profile_smooth)
+            
+            print(f"Found {len(row_peaks)} horizontal grid lines")
+            print(f"Found {len(col_peaks)} vertical grid lines")
+            
+            # Progress update
             self.progress_bar.setValue(50)
             
-            # Use DBSCAN to consolidate peaks belonging to the same plot
-            from sklearn.cluster import DBSCAN
+            # Convert peak indices to physical coordinates
+            row_positions = y_grid[row_peaks]
+            col_positions = x_grid[col_peaks]
             
-            if len(peak_coords) > 0:
-                coords = np.array(peak_coords)
-                
-                # Analyze nearest neighbor distances to find optimal DBSCAN epsilon
-                from sklearn.neighbors import NearestNeighbors
-                
-                if len(coords) >= 2:  # Need at least 2 points for nearest neighbor analysis
-                    # Look at up to 20 nearest neighbors
-                    k = min(20, len(coords))
-                    nn = NearestNeighbors(n_neighbors=k)
-                    nn.fit(coords)
-                    distances, indices = nn.kneighbors(coords)
-                    
-                    # Use a more aggressive clustering approach to ensure one point per plot
-                    fifth_distances = distances[:, min(5, k-1)]
-                    epsilon = np.median(fifth_distances) * 1.5  # Increased multiplier for wider grouping
-                    
-                    print(f"DBSCAN epsilon: {epsilon}")
-                    
-                    # Apply DBSCAN clustering with the optimized epsilon
-                    clustering = DBSCAN(eps=epsilon, min_samples=1).fit(coords)
-                    
-                    # For each cluster, find the centroid
-                    plot_centers = []
-                    for label in set(clustering.labels_):
-                        cluster_points = coords[clustering.labels_ == label]
-                        
-                        if len(cluster_points) > 0:
-                            # Calculate the centroid of this cluster
-                            centroid = np.mean(cluster_points, axis=0)
-                            
-                            # For better accuracy, find the highest point near the centroid
-                            best_point = None
-                            max_z_val = -1
-                            
-                            # Check each original point in this cluster
-                            for point in cluster_points:
-                                x_pos, y_pos = point
-                                x_idx = np.clip(np.searchsorted(x_grid, x_pos) - 1, 0, grid_size - 1)
-                                y_idx = np.clip(np.searchsorted(y_grid, y_pos) - 1, 0, grid_size - 1)
-                                
-                                if z_normalized[x_idx, y_idx] > max_z_val:
-                                    max_z_val = z_normalized[x_idx, y_idx]
-                                    best_point = (x_pos, y_pos)
-                            
-                            if best_point:
-                                plot_centers.append(best_point)
-                            else:
-                                # Fallback to centroid if we couldn't find a good point
-                                plot_centers.append((centroid[0], centroid[1]))
-                else:
-                    # If we have very few points, use them directly
-                    plot_centers = peak_coords
-            else:
-                plot_centers = []
+            # Create the grid by generating all intersection points
+            plot_centers = []
+            for y_pos in row_positions:
+                for x_pos in col_positions:
+                    plot_centers.append((x_pos, y_pos))
             
-            # Store the detected plots
+            # Progress update
+            self.progress_bar.setValue(60)
+            
+            # Create binary grid for later use
+            binary_grid = np.zeros_like(z_grid, dtype=np.int32)
+            
+            for center in plot_centers:
+                x_pos, y_pos = center
+                
+                # Find closest grid indices
+                x_idx = np.argmin(np.abs(x_grid - x_pos))
+                y_idx = np.argmin(np.abs(y_grid - y_pos))
+                
+                # Mark a small area around each plot
+                box_size = 5
+                x_start = max(0, x_idx - box_size)
+                x_end = min(grid_size - 1, x_idx + box_size)
+                y_start = max(0, y_idx - box_size)
+                y_end = min(grid_size - 1, y_idx + box_size)
+                
+                binary_grid[y_start:y_end+1, x_start:x_end+1] = 1
+            
+            # Store results
+            self.binary_grid = binary_grid
             self.barycenters = plot_centers
             
-            self.progress_bar.setValue(90)
+            # Progress update
+            self.progress_bar.setValue(70)
             
             # Visualization
             self.figure.clear()
+            
+            # Set figure facecolor to black
+            self.figure.set_facecolor('black')
+            
             ax = self.figure.add_subplot(111)
+            ax.set_facecolor('black')  # Set axes background to black
             
-            # Set black background
-            ax.set_facecolor('black')
-            self.figure.patch.set_facecolor('black')
-            
-            # Show height map using grayscale colormap
+            # Normalize height map for visualization
+            z_normalized = (z_smooth - np.min(z_smooth)) / (np.max(z_smooth) - np.min(z_smooth))
             height_map = z_normalized.T  # Transpose for correct orientation
+            
+            # Display height map with improved contrast
             img = ax.imshow(
                 height_map,
-                cmap='gray',  # Black to white colormap
+                cmap='gray',  # Pure grayscale
                 origin='lower',
                 extent=[x.min(), x.max(), y.min(), y.max()],
-                aspect='auto'
+                aspect='auto',
+                vmin=np.percentile(z_normalized, 10),  # Enhance contrast
+                vmax=np.percentile(z_normalized, 90)
             )
+            
+            # Progress update
+            self.progress_bar.setValue(80)
             
             # Plot detected points with red markers
             if plot_centers:
                 centers_x = [p[0] for p in plot_centers]
                 centers_y = [p[1] for p in plot_centers]
                 
-                ax.scatter(centers_x, centers_y, c='red', marker='o', s=60, edgecolors='white', 
-                           linewidth=1.5, label=f'Plots détectés ({len(plot_centers)})')
+                ax.scatter(centers_x, centers_y, c='red', marker='o', s=50, edgecolors='white', 
+                            linewidth=1.0, label=f'Plots détectés ({len(plot_centers)})')
+                
+                # Add grid lines to show the detected grid structure
+                for y_pos in row_positions:
+                    ax.axhline(y=y_pos, color='blue', linestyle='--', alpha=0.3)
+                
+                for x_pos in col_positions:
+                    ax.axvline(x=x_pos, color='green', linestyle='--', alpha=0.3)
             
             # Add information box with better visibility
             info_text = f"Plots détectés: {len(plot_centers)}\n"
-            info_text += f"Grid Size: {grid_size}x{grid_size}\n"
-            info_text += f"Threshold: {height_threshold:.2f}"
+            info_text += f"Grid Size: {len(col_peaks)}×{len(row_peaks)}\n"
+            info_text += f"Z range: {z_range:.4f} mm"
             
             ax.text(0.02, 0.98, info_text, transform=ax.transAxes, verticalalignment='top',
-                    bbox=dict(boxstyle='round', facecolor='white', alpha=0.9), 
-                    fontsize=10, fontweight='bold')
+                    bbox=dict(boxstyle='round', facecolor='white', alpha=0.8), 
+                    fontsize=10, fontweight='bold', color='black')
             
-            ax.set_title("Détection de plots avec analyse de hauteur", fontsize=14, fontweight='bold')
-            ax.set_xlabel("X (mm)", fontsize=12)
-            ax.set_ylabel("Y (mm)", fontsize=12)
+            # Set title and labels with white text for black background
+            ax.set_title("Détection de plots avec analyse de grille", fontsize=14, fontweight='bold', color='white')
+            ax.set_xlabel("X (mm)", fontsize=12, color='white')
+            ax.set_ylabel("Y (mm)", fontsize=12, color='white')
+            ax.tick_params(colors='white')
+            
+            # Turn off grid
             ax.grid(False)
-            if plot_centers:
-                ax.legend(loc='lower right')
             
+            # Add colorbar with appropriate styling for black background
+            cbar = plt.colorbar(img, ax=ax)
+            cbar.set_label('Hauteur', color='white')
+            cbar.ax.yaxis.set_tick_params(color='white')
+            cbar.outline.set_edgecolor('white')
+            plt.setp(plt.getp(cbar.ax.axes, 'yticklabels'), color='white')
+            
+            if plot_centers:
+                legend = ax.legend(loc='lower right')
+                # Set the legend text color to white for black background
+                for text in legend.get_texts():
+                    text.set_color('white')
+                legend.get_frame().set_facecolor('#333333')  # Dark gray background for legend
+            
+            # Force update to ensure black background is applied
             self.canvas.draw()
             self.progress_bar.setValue(100)
             QApplication.processEvents()
+            
             # Reset progress bar format after a short delay
             QTimer.singleShot(1000, lambda: self.progress_bar.setFormat("%p%"))
             QTimer.singleShot(1500, lambda: self.progress_bar.setValue(0))
 
-            height_threshold = 0.9  # Use the same threshold from earlier in the function
-            binary_grid = (z_normalized > height_threshold).astype(np.int32)
-            self.binary_grid = binary_grid  # Set the binary grid as a class attribute
-
             # Display message
-            self.statusBar().showMessage(f"Détecté {len(plot_centers)} plots. Grille binaire créée.")
-            self.progress_bar.setValue(0)
-            self.progress_bar.setFormat("Détection de grille: %p%")
-            QApplication.processEvents()
-
+            grid_size = f"{len(col_peaks)}×{len(row_peaks)}"
+            self.statusBar().showMessage(f"Détecté {len(plot_centers)} plots dans une grille {grid_size}")
+            
             return plot_centers
                     
         except Exception as e:
             self.statusBar().showMessage(f"Erreur dans la détection: {str(e)}")
             import traceback
             traceback.print_exc()
-            if 'progress' in locals():
-                self.progress_bar.setValue(100)
-                QApplication.processEvents()
-                # Reset progress bar format after a short delay
-                QTimer.singleShot(1000, lambda: self.progress_bar.setFormat("%p%"))
-                QTimer.singleShot(1500, lambda: self.progress_bar.setValue(0))
+            self.progress_bar.setValue(100)
+            QApplication.processEvents()
+            # Reset progress bar format after a short delay
+            QTimer.singleShot(1000, lambda: self.progress_bar.setFormat("%p%"))
+            QTimer.singleShot(1500, lambda: self.progress_bar.setValue(0))
             return []
 
     def detect_levels(self):
-        """Improved grid detection to identify X and Y levels from detected plots"""
+        """Improved grid detection to identify X and Y levels that align with detected plots"""
         if self.binary_grid is None or self.points is None:
             self.statusBar().showMessage("Erreur : Grille binaire ou points manquants.")
             return
@@ -869,167 +945,61 @@ class UnifiedInterface(QMainWindow):
             print(f"Traitement des barycentres {len(centers_x)} pour la détection de grille")
             self.progress_bar.setValue(20)
 
-            # STEP 1: Identify rows and columns using clustering
-            # First, identify Y levels (horizontal rows of plots)
-            from sklearn.cluster import KMeans
-
-            # Determine number of clusters based on data distribution
-            # Let's analyze the y-coordinates to estimate how many rows we have
-            y_coords = np.array(centers_y).reshape(-1, 1)
-
-            # Use the gap statistic or similar to estimate optimal cluster count
-            # For simplicity, we can use a range and select the best
-            max_clusters = min(
-                20, len(centers_y) // 2
-            )  # Don't create too many clusters
-
-            # Try a range of cluster counts and find the one with lowest inertia derivative
-            inertias = []
-            for k in range(2, max_clusters + 1):
-                kmeans = KMeans(n_clusters=k, random_state=42)
-                kmeans.fit(y_coords)
-                inertias.append(kmeans.inertia_)
-
-            # Find where the inertia starts to decrease more slowly (elbow method)
-            optimal_clusters_y = 2  # Default
-            if len(inertias) > 2:
-                derivatives = np.diff(inertias)
-                inflection_point = np.argmin(np.diff(derivatives)) + 2
-                optimal_clusters_y = inflection_point + 2
-
-            print(f"Clusters Y optimaux estimés : {optimal_clusters_y}")
-
-            # Apply KMeans with the optimal number of clusters
-            kmeans_y = KMeans(n_clusters=optimal_clusters_y, random_state=42)
-            y_labels = kmeans_y.fit_predict(y_coords)
-            y_centers = kmeans_y.cluster_centers_.flatten()
-
+            # STEP 1: Identify unique X and Y coordinates from barycenters
+            # This is the key improvement - use the actual detected plot positions
+            # to determine the grid lines
+            
+            # Use a clustering approach to identify unique coordinates
+            # Function to cluster nearby values
+            def cluster_coordinates(coords, tolerance=0.01):
+                if not coords:
+                    return []
+                    
+                # Sort coordinates
+                sorted_coords = sorted(coords)
+                
+                # Initialize clusters with the first coordinate
+                clusters = [[sorted_coords[0]]]
+                
+                # Cluster similar coordinates
+                for coord in sorted_coords[1:]:
+                    # If close to the last cluster, add to it
+                    if abs(coord - clusters[-1][-1]) < tolerance:
+                        clusters[-1].append(coord)
+                    else:
+                        # Otherwise, start a new cluster
+                        clusters.append([coord])
+                
+                # Calculate the average for each cluster
+                cluster_centers = [sum(cluster) / len(cluster) for cluster in clusters]
+                
+                return cluster_centers
+            
+            # Get unique X and Y coordinates by clustering
+            unique_x = cluster_coordinates(centers_x)
+            unique_y = cluster_coordinates(centers_y)
+            
             self.progress_bar.setValue(40)
-
-            # Now identify X levels (vertical columns of plots)
-            x_coords = np.array(centers_x).reshape(-1, 1)
-
-            # Similarly for X clusters
-            max_clusters = min(20, len(centers_x) // 2)
-
-            inertias = []
-            for k in range(2, max_clusters + 1):
-                kmeans = KMeans(n_clusters=k, random_state=42)
-                kmeans.fit(x_coords)
-                inertias.append(kmeans.inertia_)
-
-            optimal_clusters_x = 2  # Default
-            if len(inertias) > 2:
-                derivatives = np.diff(inertias)
-                inflection_point = np.argmin(np.diff(derivatives)) + 2
-                optimal_clusters_x = inflection_point + 2
-
-            print(f"Clusters X optimaux estimés : {optimal_clusters_x}")
-
-            kmeans_x = KMeans(n_clusters=optimal_clusters_x, random_state=42)
-            x_labels = kmeans_x.fit_predict(x_coords)
-            x_centers = kmeans_x.cluster_centers_.flatten()
-
-            self.progress_bar.setValue(60)
-
-            # STEP 2: Fit lines to each row and column
-            from sklearn.linear_model import LinearRegression, RANSACRegressor
-
-            # Initialize for storing level data with more robust duplicate filtering
-            y_positions = set()
-            x_positions = set()
+            
+            # STEP 2: Create grid lines using these unique coordinates
             y_levels = []  # Format will be [(a, b), ...] where y = ax + b
             x_levels = []  # Format will be [(a, b), ...] where x = ay + b
-
-            for i in range(optimal_clusters_y):
-                # Get points in this cluster
-                cluster_indices = np.where(y_labels == i)[0]
-
-                if len(cluster_indices) >= 2:  # Need at least 2 points for a line
-                    cluster_x = np.array([centers_x[j] for j in cluster_indices])
-                    cluster_y = np.array([centers_y[j] for j in cluster_indices])
-        
-                    # Calculate the median y-value for this cluster
-                    median_y = np.median(cluster_y)
-        
-                    # Round to 2 decimal places for better duplicate detection
-                    y_rounded = round(median_y, 2)
-        
-                    # Check if we already have a line very close to this y-position
-                    if any(abs(y_rounded - existing_y) < 0.04 for existing_y in y_positions):
-                        continue  # Skip this line as it's too close to an existing one
-        
-                    # Fit line using RANSAC for robustness
-                    ransac = RANSACRegressor(random_state=42)
-                    ransac.fit(cluster_x.reshape(-1, 1), cluster_y)
-        
-                    a = ransac.estimator_.coef_[0]
-                    b = ransac.estimator_.intercept_
-        
-                    # Only keep lines with reasonable slopes (nearly horizontal)
-                    if abs(a) < 0.1:  # This means the line is fairly horizontal
-                        y_levels.append((a, b))
-                        y_positions.add(y_rounded)
-
-            for i in range(optimal_clusters_x):
-                # Get points in this cluster
-                cluster_indices = np.where(x_labels == i)[0]
-
-                if len(cluster_indices) >= 2:  # Need at least 2 points for a line
-                    cluster_x = np.array([centers_x[j] for j in cluster_indices])
-                    cluster_y = np.array([centers_y[j] for j in cluster_indices])
-        
-                    # Calculate the median x-value for this cluster
-                    median_x = np.median(cluster_x)
-        
-                    # Round to 2 decimal places for better duplicate detection
-                    x_rounded = round(median_x, 2)
-        
-                    # Check if we already have a line very close to this x-position
-                    if any(abs(x_rounded - existing_x) < 0.04 for existing_x in x_positions):
-                        continue  # Skip this line as it's too close to an existing one
-        
-                    # For X level, the line is x = ay + b, so we fit y as input, x as output
-                    ransac = RANSACRegressor(random_state=42)
-                    ransac.fit(cluster_y.reshape(-1, 1), cluster_x)
-        
-                    a = ransac.estimator_.coef_[0]
-                    b = ransac.estimator_.intercept_
-        
-                    # Only keep lines with reasonable slopes (nearly vertical)
-                    if abs(a) > 10 or abs(a) < 0.1:  # This means the line is either very steep or nearly vertical
-                        x_levels.append((a, b))
-                        x_positions.add(x_rounded)
-
-            # Function to filter duplicate lines
-            def filter_duplicate_lines(levels, tolerance=0.03):
-                if not levels:
-                    return []
-                
-                sorted_levels = sorted(levels, key=lambda x: x[1])  # Sort by y-intercept
-                filtered_levels = [sorted_levels[0]]
-                
-                for level in sorted_levels[1:]:
-                    # Check if this level is too close to any existing level
-                    too_close = False
-                    for existing in filtered_levels:
-                        # Calculate distance between intercepts
-                        if abs(level[1] - existing[1]) < tolerance:
-                            too_close = True
-                            break
-                    if not too_close:
-                        filtered_levels.append(level)
-                
-                return filtered_levels
-
-            # Filter out duplicate lines
-            y_levels = filter_duplicate_lines(y_levels)
-            x_levels = filter_duplicate_lines(x_levels)
-
+            
+            # For each unique Y coordinate, create a horizontal line (y = ax + b)
+            for y_coord in unique_y:
+                # For a horizontal line, a=0, b=y_coord
+                y_levels.append((0, y_coord))
+            
+            # For each unique X coordinate, create a vertical line (x = ay + b)
+            for x_coord in unique_x:
+                # For a vertical line, a=0, b=x_coord
+                # Note: For vertical lines, we use x = ay + b format where a=0
+                x_levels.append((0, x_coord))
+            
+            self.progress_bar.setValue(60)
+            
             # Store the detected levels
             self.detected_levels = {"y_levels": y_levels, "x_levels": x_levels}
-
-            self.progress_bar.setValue(80)
 
             # Update the UI
             self.level_combo.clear()
@@ -1044,6 +1014,8 @@ class UnifiedInterface(QMainWindow):
                 ]
             )
 
+            self.progress_bar.setValue(80)
+            
             # VISUALIZATION SECTION - Simplified approach
             # First, clear the figure and set up black background
             self.figure.clear()
@@ -1054,7 +1026,7 @@ class UnifiedInterface(QMainWindow):
             # Plot Y levels (horizontal blue lines)
             x_range = np.linspace(self.points[:, 0].min(), self.points[:, 0].max(), 100)
             for i, (a, b) in enumerate(y_levels):
-                y_values = a * x_range + b
+                y_values = np.ones_like(x_range) * b  # Constant y = b
                 ax.plot(
                     x_range,
                     y_values,
@@ -1066,7 +1038,7 @@ class UnifiedInterface(QMainWindow):
             # Plot X levels (vertical green lines)
             y_range = np.linspace(self.points[:, 1].min(), self.points[:, 1].max(), 100)
             for i, (a, b) in enumerate(x_levels):
-                x_values = a * y_range + b
+                x_values = np.ones_like(y_range) * b  # Constant x = b
                 ax.plot(
                     x_values,
                     y_range,
@@ -1075,38 +1047,25 @@ class UnifiedInterface(QMainWindow):
                     linewidth=2.5,
                 )
 
-            # Create a grid of all intersection points
-            grid_points = []
-            for y_level in y_levels:
-                a_y, b_y = y_level  # y = a_y*x + b_y
-                
-                for x_level in x_levels:
-                    a_x, b_x = x_level  # x = a_x*y + b_x
-                    
-                    # Calculate the intersection point of these two lines
-                    if abs(1 - a_y*a_x) < 1e-10:  # Check for parallel lines
-                        continue
-                        
-                    # Solve the system of equations
-                    y_intersect = (a_y*b_x + b_y) / (1 - a_y*a_x)
-                    x_intersect = a_x*y_intersect + b_x
-                    
-                    grid_points.append((x_intersect, y_intersect))
-
-            # Plot all grid intersection points
-            if grid_points:
-                grid_x = [p[0] for p in grid_points]
-                grid_y = [p[1] for p in grid_points]
-                ax.scatter(grid_x, grid_y, c="red", s=60, edgecolors='white', linewidth=1.5)
+            # Plot the barycenters (the plots)
+            ax.scatter(
+                centers_x, 
+                centers_y, 
+                color="red", 
+                s=60, 
+                label="Barycentres de plots"
+            )
 
             # Set title and labels
             ax.set_title(
                 "Grille détectée (niveaux X et Y)",
                 fontsize=14,
-                fontweight="bold"
+                fontweight="bold",
+                color="white"
             )
-            ax.set_xlabel("X (mm)", fontsize=12)
-            ax.set_ylabel("Y (mm)", fontsize=12)
+            ax.set_xlabel("X (mm)", fontsize=12, color="white")
+            ax.set_ylabel("Y (mm)", fontsize=12, color="white")
+            ax.tick_params(colors="white")
 
             # Create legend with better visibility
             from matplotlib.lines import Line2D
@@ -1124,7 +1083,9 @@ class UnifiedInterface(QMainWindow):
                 Line2D([0], [0], color="blue", linestyle="-", linewidth=2.5, label="Niveaux Y"),
                 Line2D([0], [0], color="green", linestyle="-", linewidth=2.5, label="Niveaux X"),
             ]
-            ax.legend(handles=legend_elements, loc="upper right", framealpha=0.9)
+            legend = ax.legend(handles=legend_elements, loc="upper right", framealpha=0.9)
+            for text in legend.get_texts():
+                text.set_color("black")
 
             self.canvas.draw()
             self.progress_bar.setValue(100)
@@ -1148,130 +1109,12 @@ class UnifiedInterface(QMainWindow):
             import traceback
             traceback.print_exc()
 
-    def detect_levels_from_centers(self, centers_x, centers_y, threshold=0.3):
-        """Helper function to detect linear levels from cluster centers using RANSAC"""
-        if (
-            len(centers_x) < 2 or len(centers_y) < 2
-        ):  # Need at least 2 points for a line
-            return []
-
-        centers_x = np.array(centers_x)
-        centers_y = np.array(centers_y)
-
-        # Stack coordinates and sort by y-value to process rows
-        centers = np.vstack((centers_x, centers_y)).T
-        centers = centers[np.argsort(centers[:, 1])]
-
-        # Use RANSAC for more robust line detection
-        # Try to automatically determine grid spacing
-        y_diffs = np.diff(np.sort(centers[:, 1]))
-        y_diffs = y_diffs[y_diffs > 0]  # Filter out zeros
-
-        if len(y_diffs) > 0:
-            # Estimate grid spacing using most common difference
-            from scipy import stats
-
-            # Round to 2 decimals to handle floating point differences
-            rounded_diffs = np.round(y_diffs, decimals=2)
-            mode_result = stats.mode(rounded_diffs)
-
-            # In newer scipy versions, mode returns a ModeResult object
-            if hasattr(mode_result, "mode"):
-                probable_spacing = mode_result.mode[0]
-            else:
-                # For older scipy versions
-                probable_spacing = mode_result[0][0]
-
-            # Set threshold as a percentage of spacing, with a minimum value
-            threshold = max(threshold, probable_spacing * 0.5)
-            print(f"Utilisation du seuil {threshold} pour la détection de niveau")
-
-        levels = []
-        current_level = [centers[0]]
-
-        for i in range(1, len(centers)):
-            if abs(centers[i, 1] - current_level[-1][1]) <= threshold:
-                current_level.append(centers[i])
-            else:
-                if len(current_level) >= 2:
-                    current_level = np.array(current_level)
-                    # Use RANSAC for robust fitting
-                    try:
-                        from sklearn.linear_model import (
-                            RANSACRegressor,
-                            LinearRegression,
-                        )
-
-                        ransac = RANSACRegressor(
-                            LinearRegression(),
-                            min_samples=2,
-                            residual_threshold=0.1,
-                            max_trials=100,
-                            random_state=42,
-                        )
-                        # The first coordinate is the x input, the second is the y output
-                        ransac.fit(
-                            current_level[:, 0].reshape(-1, 1), current_level[:, 1]
-                        )
-                        a, b = ransac.estimator_.coef_[0], ransac.estimator_.intercept_
-
-                        # Check if the slope is reasonable (not too steep)
-                        if abs(a) < 5.0:
-                            levels.append((a, b))
-                    except Exception as e:
-                        print(
-                            f"Échec de RANSAC : {str(e)}, retour à la régression linéaire"
-                        )
-                        # Fallback to regular linear regression
-                        try:
-                            reg = LinearRegression().fit(
-                                current_level[:, 0].reshape(-1, 1), current_level[:, 1]
-                            )
-                            a, b = reg.coef_[0], reg.intercept_
-                            if abs(a) < 5.0:
-                                levels.append((a, b))
-                        except Exception as e2:
-                            print(f"LinearRegression a également échoué : {str(e2)}")
-
-                # Start a new level
-                current_level = [centers[i]]
-
-        # Process the last group
-        if len(current_level) >= 2:
-            current_level = np.array(current_level)
-            try:
-                from sklearn.linear_model import RANSACRegressor, LinearRegression
-
-                ransac = RANSACRegressor(
-                    LinearRegression(),
-                    min_samples=2,
-                    residual_threshold=0.1,
-                    max_trials=100,
-                    random_state=42,
-                )
-                ransac.fit(current_level[:, 0].reshape(-1, 1), current_level[:, 1])
-                a, b = ransac.estimator_.coef_[0], ransac.estimator_.intercept_
-                if abs(a) < 5.0:
-                    levels.append((a, b))
-            except:
-                try:
-                    reg = LinearRegression().fit(
-                        current_level[:, 0].reshape(-1, 1), current_level[:, 1]
-                    )
-                    a, b = reg.coef_[0], reg.intercept_
-                    if abs(a) < 5.0:
-                        levels.append((a, b))
-                except:
-                    pass
-
-        return levels
-
     def view_signal(self):
-        """Display signal profile exactly matching the provided visualization style"""
+        """Display signal profile without height and width calculations"""
         try:
             # VALIDATION
             if self.points is None or len(self.points) == 0:
-                self.statusBar().showMessage("Veuillez d’abord charger les données STL !")
+                self.statusBar().showMessage("Veuillez d'abord charger les données STL !")
                 return
                 
             # PARSE LEVEL
@@ -1282,6 +1125,84 @@ class UnifiedInterface(QMainWindow):
                 return
                 
             a, b = float(match.group(1)), float(match.group(2))
+            
+            # Extract level name and parameters for status and UI updates
+            if "Ligne en Y" in level_text:
+                base_text = f"Ligne en Y {level_text.split('Ligne en Y')[1].split(':')[0].strip()}"
+            elif "Ligne en X" in level_text:
+                base_text = f"Ligne en X {level_text.split('Ligne en X')[1].split(':')[0].strip()}"
+            elif "Line in Y" in level_text:
+                base_text = f"Line in Y {level_text.split('Line in Y')[1].split(':')[0].strip()}"
+            elif "Line in X" in level_text:
+                base_text = f"Line in X {level_text.split('Line in X')[1].split(':')[0].strip()}"
+            else:
+                base_text = level_text
+                
+            # Include A and B parameters
+            title_text = f"{base_text} (A={a:.4f}, B={b:.4f})"
+            
+            # Update the viz_label text (this label was added in setup_ui)
+            try:
+                # First check if the label exists, if not, create it
+                if not hasattr(self, 'viz_label'):
+                    # Find the viz_frame that contains the plotting canvas
+                    for child in self.findChildren(QFrame):
+                        if hasattr(child, 'layout') and child.layout() is not None:
+                            for i in range(child.layout().count()):
+                                item = child.layout().itemAt(i)
+                                if item is not None and item.widget() == self.canvas:
+                                    # This is the viz_frame, find the viz_label position
+                                    viz_label_exists = False
+                                    for j in range(child.layout().count()):
+                                        item = child.layout().itemAt(j)
+                                        if item is not None and item.widget() is not None and isinstance(item.widget(), QLabel) and "Analyse 2D" in item.widget().text():
+                                            viz_label_exists = True
+                                            # Create our title label
+                                            self.viz_label = QLabel(f"Profil du signal: {title_text}")
+                                            self.viz_label.setAlignment(Qt.AlignCenter)
+                                            self.viz_label.setStyleSheet(
+                                                "font-size: 14px; font-weight: bold; color: black; padding: 4px;"
+                                            )
+                                            # Insert it after the "Analyse 2D" label
+                                            child.layout().insertWidget(j+1, self.viz_label)
+                                            break
+                                    
+                                    # If viz_label doesn't exist, add it at the top as fallback
+                                    if not viz_label_exists:
+                                        self.viz_label = QLabel(f"Profil du signal: {title_text}")
+                                        self.viz_label.setAlignment(Qt.AlignCenter)
+                                        self.viz_label.setStyleSheet(
+                                            "font-size: 14px; font-weight: bold; color: black; padding: 4px;"
+                                        )
+                                        child.layout().insertWidget(0, self.viz_label)
+                                    break
+                else:
+                    # Update existing label
+                    self.viz_label.setText(f"Profil du signal: {title_text}")
+                    
+                    # Try to ensure it's below the Analyse 2D label if it exists
+                    parent = self.viz_label.parent()
+                    if parent and hasattr(parent, 'layout') and parent.layout() is not None:
+                        layout = parent.layout()
+                        viz_label_index = -1
+                        analyse_label_index = -1
+                        
+                        # Find the indices of our labels
+                        for i in range(layout.count()):
+                            item = layout.itemAt(i)
+                            if item and item.widget() == self.viz_label:
+                                viz_label_index = i
+                            elif item and item.widget() and isinstance(item.widget(), QLabel) and "Analyse 2D" in item.widget().text():
+                                analyse_label_index = i
+                        
+                        # If our label is before the Analyse 2D label, move it
+                        if viz_label_index >= 0 and analyse_label_index >= 0 and viz_label_index < analyse_label_index:
+                            widget = layout.takeAt(viz_label_index).widget()
+                            layout.insertWidget(analyse_label_index + 1, widget)
+            except Exception as label_error:
+                print(f"Error updating viz_label: {str(label_error)}")
+                # Continue even if updating the label fails
+                pass
             
             # DATA EXTRACTION
             if "Ligne en Y" in level_text or "Line in Y" in level_text:
@@ -1317,12 +1238,9 @@ class UnifiedInterface(QMainWindow):
             filtered_axis = filtered_axis[sort_indices]
             filtered_z = filtered_z[sort_indices]
             
-            # Convert to micrometers as shown in the example
+            # Convert to micrometers
             filtered_axis_um = filtered_axis * 1000  # mm to µm
             filtered_z_um = filtered_z * 1000  # mm to µm
-            
-            # NOTE: Based on the provided image, the Z values are in nanometers range (60000-100000)
-            # Rather than assuming a fixed conversion, we'll preserve the data scale
             
             # BINNING to create a cleaner signal
             bin_count = 500  # High resolution
@@ -1365,140 +1283,60 @@ class UnifiedInterface(QMainWindow):
             from scipy.ndimage import gaussian_filter1d
             smoothed_z = gaussian_filter1d(binned_z, sigma=1.0)
             
-            # PEAK DETECTION
-            from scipy.signal import find_peaks
-            
-            # Detect peaks (prominences adjusted for the higher scale)
-            z_range = np.max(smoothed_z) - np.min(smoothed_z)
-            peaks, peak_properties = find_peaks(smoothed_z, prominence=z_range*0.1, distance=20, height=np.median(smoothed_z))
-            
-            # Detect valleys 
-            valleys, valley_properties = find_peaks(-smoothed_z, prominence=z_range*0.1, distance=20)
-            
-            # Calculate baseline level from valleys
-            if len(valleys) > 0:
-                baseline_level = np.median(smoothed_z[valleys])
-            else:
-                baseline_level = np.percentile(smoothed_z, 10)  # Fallback: use lower 10% as baseline
-            
-            # Identify peak width boundaries at baseline level
-            peak_widths = []
-            for peak_idx in peaks:
-                # Look left to find width boundary
-                left_idx = peak_idx
-                while left_idx > 0 and smoothed_z[left_idx] > baseline_level + z_range*0.05:
-                    left_idx -= 1
-                    
-                # Look right to find width boundary
-                right_idx = peak_idx
-                while right_idx < len(smoothed_z)-1 and smoothed_z[right_idx] > baseline_level + z_range*0.05:
-                    right_idx += 1
-                    
-                # Calculate width in µm
-                width = bin_centers[right_idx] - bin_centers[left_idx]
-                peak_widths.append({
-                    'peak_idx': peak_idx,
-                    'left_idx': left_idx,
-                    'right_idx': right_idx,
-                    'width': width,
-                    'mid_x': (bin_centers[left_idx] + bin_centers[right_idx]) / 2
-                })
-            
             # PLOTTING
             self.figure.clear()
             ax = self.figure.add_subplot(111)
             
-            # Plot the profile with blue line as shown in the example
-            ax.plot(bin_centers, smoothed_z, 'b-', lw=1.5)
+            # Find the main signal region (exclude the drops at the beginning and end)
+            z_threshold = np.percentile(smoothed_z, 15)  # Use 15th percentile to identify baseline
+            valid_signal = smoothed_z > z_threshold
             
-            # Add baseline
-            ax.axhline(y=baseline_level, color='gray', linestyle='--', alpha=0.6)
+            if np.any(valid_signal):
+                valid_indices = np.where(valid_signal)[0]
+                start_idx = max(0, valid_indices[0] - 5)  # Add small margin
+                end_idx = min(len(smoothed_z) - 1, valid_indices[-1] + 5)
+                
+                # Plot only the valid signal portion
+                ax.plot(bin_centers[start_idx:end_idx], smoothed_z[start_idx:end_idx], 'b-', lw=1.5)
+                
+                # Adjust axis limits to focus on the valid signal
+                x_min = bin_centers[start_idx]
+                x_max = bin_centers[end_idx-1]
+                margin_x = (x_max - x_min) * 0.05
+                ax.set_xlim(x_min - margin_x, x_max + margin_x)
+            else:
+                # If no valid signal found, plot everything
+                ax.plot(bin_centers, smoothed_z, 'b-', lw=1.5)
             
-            # Configure grid to match example
+            # Configure grid
             ax.grid(True, linestyle='-', alpha=0.3, color='lightgray')
             
-            # Set axis limits with appropriate margins
-            margin_x = (axis_max - axis_min) * 0.05
-            ax.set_xlim(axis_min - margin_x, axis_max + margin_x)
-            
-            # Set z limits generously to match example's style
-            z_min = np.min(smoothed_z) - z_range * 0.1
-            z_max = np.max(smoothed_z) + z_range * 0.05
+            # Set z limits with reasonable margins
+            valid_z = smoothed_z[valid_signal] if np.any(valid_signal) else smoothed_z
+            z_min = np.min(valid_z) - (np.max(valid_z) - np.min(valid_z)) * 0.1
+            z_max = np.max(valid_z) + (np.max(valid_z) - np.min(valid_z)) * 0.05
             ax.set_ylim(z_min, z_max)
-            
-            # Add title
-            ax.set_title(f"Profil du signal : {level_text}", fontsize=14, fontweight='bold')
             
             # Label axes
             ax.set_xlabel(axis_label, fontsize=12)
             ax.set_ylabel("Z (µm)", fontsize=12)
             
-            # ANNOTATIONS
-            # Add peak height annotations
-            for peak_idx in peaks:
-                peak_height = smoothed_z[peak_idx] - baseline_level
-                ax.annotate(
-                    f"{peak_height:.1f} µm",
-                    xy=(bin_centers[peak_idx], smoothed_z[peak_idx]),
-                    xytext=(0, 5),
-                    textcoords='offset points',
-                    ha='center',
-                    fontsize=9,
-                    bbox=dict(boxstyle='round,pad=0.3', fc='yellow', alpha=0.7),
-                )
-            
-            # Add width annotations
-            for width_data in peak_widths:
-                # Position the label below the baseline
-                label_y = baseline_level - z_range * 0.02
-                
-                ax.annotate(
-                    f"{width_data['width']:.1f} µm",
-                    xy=(width_data['mid_x'], label_y),
-                    xytext=(0, -15),
-                    textcoords='offset points',
-                    ha='center',
-                    fontsize=9,
-                    bbox=dict(boxstyle='round,pad=0.3', fc='cyan', alpha=0.7),
-                )
-                
-            # Add profile analysis box
-            if len(peaks) > 0:
-                peak_heights = [smoothed_z[idx] - baseline_level for idx in peaks]
-                avg_height = np.mean(peak_heights)
-                
-                # Calculate average width
-                avg_width = np.mean([w['width'] for w in peak_widths]) if peak_widths else 0
-                
-                stats_text = f"Analyse de profil :\n"
-                stats_text += f"Pics: {len(peaks)}\n"
-                stats_text += f"Hauteur moyenne : {avg_height:.1f} µm\n"
-                
-                if len(peak_widths) > 0:
-                    stats_text += f"Longeur moyenne: {avg_width:.1f} µm"
-                
-                # Position in top left as shown in example
-                ax.text(
-                    0.02, 0.98, stats_text,
-                    transform=ax.transAxes,
-                    fontsize=10,
-                    va='top',
-                    bbox=dict(boxstyle='round,pad=0.5', fc='white', alpha=0.8)
-                )
-                
-            # Apply tight layout
+            # Use tight layout to maximize plot area since we're not using matplotlib title
             self.figure.tight_layout()
+            
+            # Draw the canvas
             self.canvas.draw()
             
-            self.statusBar().showMessage(f"Profil du signal affiché avec {len(peaks)} pics détectés")
+            # Update status bar
+            self.statusBar().showMessage(f"Profil du signal affiché pour {title_text}")
             
         except Exception as e:
-            self.statusBar().showMessage(f"Erreur lors de l'affichage du signal : {str(e)}")
+            self.statusBar().showMessage(f"Erreur lors de l'affichage du signal : {str(e)}")
             import traceback
             traceback.print_exc()
 
     def apply_filter(self):
-        """Apply enhanced Gaussian filter while preserving cavity structure"""
+        """Apply enhanced robust Gaussian filter while preserving signal structure"""
         selected_level = self.level_combo.currentText()
         if not selected_level or not hasattr(self, "points") or self.points is None:
             self.statusBar().showMessage(
@@ -1514,7 +1352,7 @@ class UnifiedInterface(QMainWindow):
                 a = float(match.group(1))
                 b = float(match.group(2))
             else:
-                self.statusBar().showMessage(f"Impossible d'analyser le niveau : {selected_level}")
+                self.statusBar().showMessage(f"Impossible d'analyser le niveau : {selected_level}")
                 return
 
             # Determine mode from level string
@@ -1523,7 +1361,7 @@ class UnifiedInterface(QMainWindow):
             elif "Line in X" in selected_level or "Ligne en X" in selected_level:
                 mode = "X"
             else:
-                self.statusBar().showMessage(f"Format de niveau non reconnu : {selected_level}")
+                self.statusBar().showMessage(f"Format de niveau non reconnu : {selected_level}")
                 return
 
             # Extract points
@@ -1544,20 +1382,6 @@ class UnifiedInterface(QMainWindow):
                 self.statusBar().showMessage("Aucun point trouvé pour le niveau sélectionné")
                 return
 
-            # Get sigma based on resolution category, but use smaller values
-            sigma_map = {
-                "*2.5": 0.3,
-                "*5": 0.5,
-                "*10": 0.8,
-                "*15": 1.0,
-                "*25": 1.5,
-                "*50": 2.0,
-                "*75": 2.5,
-                "*100": 3.0,
-            }
-            sigma = sigma_map.get(self.category_x, 0.3)
-            print(f"Utilisation de sigma : {sigma} pour la catégorie : {self.category_x}")
-
             # Process points based on mode with binning approach
             if mode == "Y":
                 # Sort the points by x coordinate
@@ -1566,13 +1390,12 @@ class UnifiedInterface(QMainWindow):
                 sorted_z = z_filtered[sorted_indices]
 
                 # Bin the points to ensure we get data at regular intervals
-                bin_size = 0.01  # Smaller bins for higher resolution
+                bin_size = 0.005  # Smaller bins for higher resolution
                 x_min, x_max = sorted_x.min(), sorted_x.max()
                 num_bins = int((x_max - x_min) / bin_size) + 1
 
                 bin_x = []
-                bin_max_z = []  # For peaks
-                bin_min_z = []  # For cavities
+                bin_z = []
 
                 for i in range(num_bins):
                     bin_start = x_min + i * bin_size
@@ -1582,12 +1405,10 @@ class UnifiedInterface(QMainWindow):
                     if np.any(mask):
                         bin_values = sorted_z[mask]
                         bin_x.append((bin_start + bin_end) / 2)
-                        bin_max_z.append(np.max(bin_values))
-                        bin_min_z.append(np.min(bin_values))
+                        bin_z.append(np.mean(bin_values))  # Use mean for regular signal
 
                 axis_values = np.array(bin_x)
-                max_signal = np.array(bin_max_z)
-                min_signal = np.array(bin_min_z)
+                original_signal = np.array(bin_z)
 
             elif mode == "X":
                 # Similar processing for X mode
@@ -1595,13 +1416,12 @@ class UnifiedInterface(QMainWindow):
                 sorted_y = y_filtered[sorted_indices]
                 sorted_z = z_filtered[sorted_indices]
 
-                bin_size = 0.01  # Smaller bins
+                bin_size = 0.005  # Smaller bins
                 y_min, y_max = sorted_y.min(), sorted_y.max()
                 num_bins = int((y_max - y_min) / bin_size) + 1
 
                 bin_y = []
-                bin_max_z = []
-                bin_min_z = []
+                bin_z = []
 
                 for i in range(num_bins):
                     bin_start = y_min + i * bin_size
@@ -1611,127 +1431,85 @@ class UnifiedInterface(QMainWindow):
                     if np.any(mask):
                         bin_values = sorted_z[mask]
                         bin_y.append((bin_start + bin_end) / 2)
-                        bin_max_z.append(np.max(bin_values))
-                        bin_min_z.append(np.min(bin_values))
+                        bin_z.append(np.mean(bin_values))  # Use mean for regular signal
 
                 axis_values = np.array(bin_y)
-                max_signal = np.array(bin_max_z)
-                min_signal = np.array(bin_min_z)
+                original_signal = np.array(bin_z)
 
-            # Function to correct outliers
-            def correct_outliers(signal, threshold=1.5):
-                # Avoid empty array
-                if len(signal) == 0:
-                    return signal
+            # Apply selective Gaussian filter that preserves peaks
+            def selective_gaussian_filter(signal, sigma=0.3):
+                from scipy.ndimage import gaussian_filter1d
+                from scipy.signal import find_peaks
+                
+                # Detect peaks in the signal
+                peaks, _ = find_peaks(signal, prominence=0.001, distance=10)
+                
+                # Create a mask for regions near peaks
+                peak_mask = np.zeros_like(signal, dtype=bool)
+                for peak in peaks:
+                    # Mark region around peak to preserve
+                    radius = 5  # Number of points to preserve around peak
+                    start = max(0, peak - radius)
+                    end = min(len(signal), peak + radius + 1)
+                    peak_mask[start:end] = True
+                
+                # Apply regular Gaussian filter
+                smooth_signal = gaussian_filter1d(signal, sigma=sigma)
+                
+                # Create hybrid signal - keep original at peaks, filtered elsewhere
+                hybrid_signal = np.copy(signal)
+                hybrid_signal[~peak_mask] = smooth_signal[~peak_mask]
+                
+                return hybrid_signal, peak_mask
+            
+            # Apply targeted filtering
+            filtered_signal, peak_mask = selective_gaussian_filter(original_signal, sigma=0.3)
 
-                q1, q3 = np.percentile(signal, [25, 75])
-                iqr = q3 - q1
-                lower = q1 - threshold * iqr
-                upper = q3 + threshold * iqr
+            # Display results
+            self.figure.clear()
+            ax = self.figure.add_subplot(111)
 
-                corrected = signal.copy()
-                outliers = (signal < lower) | (signal > upper)
-                corrected[outliers] = np.nan
+            # Plot original signal with lower opacity
+            ax.plot(
+                axis_values,
+                original_signal,
+                "b-",
+                linewidth=1.5,
+                alpha=0.5,
+                label="Signal original",
+            )
 
-                # Handle all NaN case
-                if np.all(np.isnan(corrected)):
-                    return signal
+            # Plot filtered signal with higher opacity
+            ax.plot(
+                axis_values,
+                filtered_signal,
+                "r-",
+                linewidth=1.5,
+                label=f"Signal filtré (σ=0.3)",
+            )
 
-                # Interpolate NaN values
-                valid = ~np.isnan(corrected)
-                indices = np.arange(len(corrected))
-                if np.any(valid):  # Ensure there are valid points
-                    corrected = np.interp(indices, indices[valid], corrected[valid])
-                return corrected
-
-            # Apply outlier correction and filtering to both signals
-            if len(max_signal) > 0 and len(min_signal) > 0:
-                # Apply outlier correction
-                corrected_max = correct_outliers(max_signal)
-                corrected_min = correct_outliers(min_signal)
-
-                # Apply Gaussian filter with appropriate sigma
-                from scipy.ndimage import gaussian_filter
-                filtered_max = gaussian_filter(corrected_max, sigma=sigma)
-                filtered_min = gaussian_filter(corrected_min, sigma=sigma)
-
-                # Display results
-                self.figure.clear()
-                ax = self.figure.add_subplot(111)
-
-                # Plot raw signals with lower opacity
-                ax.plot(
-                    axis_values, max_signal, "b-", linewidth=1, alpha=0.3, label="Max brut"
+            if mode == "Y":
+                ax.set_xlabel("X (mm)", fontsize=12)
+                ax.set_ylabel("Z (mm)", fontsize=12)
+                ax.set_title(
+                    f"Signal filtré pour Y = {a:.2f}X + {b:.2f}", fontsize=14, fontweight="bold"
                 )
-                ax.plot(
-                    axis_values, min_signal, "r-", linewidth=1, alpha=0.3, label="Min brut"
-                )
-
-                # Plot filtered signals with higher opacity
-                ax.plot(
-                    axis_values,
-                    filtered_max,
-                    "b-",
-                    linewidth=2,
-                    label=f"Max filtré (σ={sigma})",
-                )
-                ax.plot(
-                    axis_values,
-                    filtered_min,
-                    "r-",
-                    linewidth=2,
-                    label=f"Min filtré (σ={sigma})",
-                )
-
-                # Fill between to show structure
-                ax.fill_between(
-                    axis_values, filtered_min, filtered_max, alpha=0.2, color="gray"
+            elif mode == "X":
+                ax.set_xlabel("Y (mm)", fontsize=12)
+                ax.set_ylabel("Z (mm)", fontsize=12)
+                ax.set_title(
+                    f"Signal filtré pour X = {a:.2f}Y + {b:.2f}", fontsize=14, fontweight="bold"
                 )
 
-                if mode == "Y":
-                    ax.set_xlabel("X (mm)", fontsize=12)
-                    ax.set_ylabel("Z (mm)", fontsize=12)
-                    ax.set_title(
-                        f"Signal filtré pour Y = {a:.2f}X + {b:.2f}", fontsize=14, fontweight="bold"
-                    )
-                elif mode == "X":
-                    ax.set_xlabel("Y (mm)", fontsize=12)
-                    ax.set_ylabel("Z (mm)", fontsize=12)
-                    ax.set_title(
-                        f"Signal filtré pour X = {a:.2f}Y + {b:.2f}", fontsize=14, fontweight="bold"
-                    )
+            ax.legend()
+            ax.grid(True, linestyle="--", alpha=0.5)
 
-                ax.legend()
-                ax.grid(True, linestyle="--", alpha=0.5)
-
-                # Add enhanced statistics annotation
-                stats_text = f"Statistiques de pic :\n"
-                stats_text += f"Max: {np.max(filtered_max):.4f} mm\n"
-                stats_text += f"Min: {np.min(filtered_max):.4f} mm\n"
-                stats_text += f"Moyenne: {np.mean(filtered_max):.4f} mm\n\n"
-
-                stats_text += f"Statistiques sur les cavités :\n"
-                stats_text += f"Profondeur maximale : {np.max(filtered_max - filtered_min):.4f} mm\n"
-                stats_text += f"Profondeur minimale : {np.min(filtered_max - filtered_min):.4f} mm\n"
-                stats_text += f"Profondeur moyenne : {np.mean(filtered_max - filtered_min):.4f} mm"
-
-                ax.text(
-                    0.02,
-                    0.02,
-                    stats_text,
-                    transform=ax.transAxes,
-                    fontsize=9,
-                    bbox=dict(facecolor="white", alpha=0.7, boxstyle="round,pad=0.5"),
-                )
-
-                self.figure.tight_layout()
-                self.canvas.draw()
-                self.statusBar().showMessage("Filtre appliqué avec succès")
-            else:
-                self.statusBar().showMessage("Pas assez de points de données pour appliquer le filtre")
+            self.figure.tight_layout()
+            self.canvas.draw()
+            self.statusBar().showMessage("Filtre robuste gaussien appliqué avec succès")
 
         except Exception as e:
-            self.statusBar().showMessage(f"Erreur lors de l'application du filtre : {str(e)}")
+            self.statusBar().showMessage(f"Erreur lors de l'application du filtre : {str(e)}")
             import traceback
             traceback.print_exc()
 
@@ -4661,5 +4439,4 @@ if __name__ == "__main__":
             window.setWindowIcon(app_icon)
     except:
         pass
-
     sys.exit(app.exec_())
