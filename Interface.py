@@ -255,6 +255,17 @@ class UnifiedInterface(QMainWindow):
         self.import_button.setIcon(self.style().standardIcon(QStyle.SP_DialogOpenButton))
         self.import_button.clicked.connect(self.import_stl)
         top_bar.addWidget(self.import_button)
+
+        self.show_heatmap_button = QPushButton("Carte sans pics")
+        self.show_heatmap_button.setIcon(self.style().standardIcon(QStyle.SP_ComputerIcon))
+        self.show_heatmap_button.clicked.connect(self.show_heatmap_without_peaks)
+        top_bar.addWidget(self.show_heatmap_button)
+
+        # Add a button for displaying the base surface
+        self.show_base_button = QPushButton("Afficher surface de base")
+        self.show_base_button.setIcon(self.style().standardIcon(QStyle.SP_FileDialogContentsView))
+        self.show_base_button.clicked.connect(self.display_base_surface)
+        top_bar.addWidget(self.show_base_button)
         
     # In the setup_ui method, modify the button connection:
         self.detect_plots_button = QPushButton("Détecter les plots")
@@ -615,295 +626,700 @@ class UnifiedInterface(QMainWindow):
         self.figure.tight_layout()
         self.canvas.draw()
 
-    def detect_plots_from_heatmap(self):
-        """
-        Adaptive grid detection that analyzes actual data structure
-        to determine grid pattern without pre-defined assumptions.
-        """
-        if self.points is None:
+    def show_heatmap_without_peaks(self):
+        """Generate and display a detailed 2D heatmap of the base surface depths with automatic parameters"""
+        if self.stl_mesh is None:
             self.statusBar().showMessage("Please load an STL file first")
-            return []
-
+            return
+            
         try:
             # Create progress indicator
             self.progress_bar.setValue(0)
-            self.progress_bar.setFormat("Detection des plots: %p%")
+            self.progress_bar.setFormat("%p%")
             QApplication.processEvents()
-
-            # Extract coordinates
-            x, y, z = self.points[:, 0], self.points[:, 1], self.points[:, 2]
             
-            # Find the z range
-            z_min = np.min(z)
-            z_max = np.max(z)
-            z_range = z_max - z_min
+            # Extract vertices from the STL mesh
+            vertices = self.stl_mesh.points.reshape(-1, 3)
+            x, y, z = vertices[:, 0], vertices[:, 1], vertices[:, 2]
             
-            # Progress update
             self.progress_bar.setValue(10)
             
-            # Create a high-resolution grid
-            grid_size = 800  # Higher resolution for better detection
+            # Create a high-resolution grid for detailed visualization
+            grid_size = 600
             x_grid = np.linspace(x.min(), x.max(), grid_size)
             y_grid = np.linspace(y.min(), y.max(), grid_size)
-            self.x_grid = x_grid
-            self.y_grid = y_grid
-            
-            # Create grid and interpolate Z values
             xx, yy = np.meshgrid(x_grid, y_grid)
             
-            # Populate the grid with Z values using nearest-neighbor interpolation
+            # Interpolate the height data onto the grid with linear interpolation
             from scipy.interpolate import griddata
-            points_xy = np.column_stack((x, y))
-            z_grid = griddata(points_xy, z, (xx, yy), method='nearest')
+            z_grid = griddata(
+                (x, y), z, 
+                (xx, yy), 
+                method='linear',
+                fill_value=np.nan
+            )
             
-            # Progress update
-            self.progress_bar.setValue(20)
+            # Fill any NaN values with nearest valid points
+            mask = np.isnan(z_grid)
+            if np.any(mask):
+                z_grid_filled = griddata(
+                    (xx[~mask], yy[~mask]), 
+                    z_grid[~mask], 
+                    (xx[mask], yy[mask]), 
+                    method='nearest'
+                )
+                z_grid[mask] = z_grid_filled
             
-            # Apply a Gaussian filter to smooth the data
-            from scipy.ndimage import gaussian_filter
-            z_smooth = gaussian_filter(z_grid, sigma=1.0)
-            
-            # Apply thresholding to highlight the grid structure
-            # First, analyze the histogram to find appropriate threshold values
-            from skimage.filters import threshold_otsu
-            
-            # Normalize the height data for better thresholding
-            z_norm = (z_smooth - np.min(z_smooth)) / (np.max(z_smooth) - np.min(z_smooth))
-            
-            # Try to automatically determine if grid is light on dark or dark on light
-            # by analyzing histogram
-            hist, bin_edges = np.histogram(z_norm.flatten(), bins=100)
-            
-            # Check if we have a bimodal distribution (grid pattern)
-            if len(hist) > 20:
-                # Find the two highest peaks in the histogram
-                peak1_idx = np.argmax(hist)
-                hist_copy = hist.copy()
-                hist_copy[max(0, peak1_idx-5):min(len(hist_copy), peak1_idx+5)] = 0
-                peak2_idx = np.argmax(hist_copy)
-                
-                # Determine which is the grid (typically the larger area)
-                if hist[peak1_idx] > hist[peak2_idx]:
-                    grid_is_light = bin_edges[peak1_idx] > 0.5
-                else:
-                    grid_is_light = bin_edges[peak2_idx] > 0.5
-            else:
-                # Default assumption: grid lines are lighter than background
-                grid_is_light = True
-            
-            # Apply Otsu thresholding
-            threshold = threshold_otsu(z_norm)
-            
-            # Create binary image where grid lines are True
-            if grid_is_light:
-                binary_grid_lines = z_norm > threshold
-            else:
-                binary_grid_lines = z_norm < threshold
-                
-            # Progress update
             self.progress_bar.setValue(30)
             
-            # Clean up the binary image
-            from scipy.ndimage import binary_opening, binary_closing
+            # Apply smoothing to reduce noise while preserving structure
+            z_grid_smooth = gaussian_filter(z_grid, sigma=0.6)
             
-            # Apply morphological operations to clean up noise
-            binary_clean = binary_opening(binary_grid_lines, iterations=1)
-            binary_clean = binary_closing(binary_clean, iterations=1)
+            # Calculate detailed height percentiles
+            height_percentiles = np.percentile(z_grid_smooth, 
+                                              [1, 5, 10, 25, 50, 75, 80, 85, 90, 95])
             
-            # Create row and column profiles
-            row_profile = np.sum(binary_clean, axis=1)
-            col_profile = np.sum(binary_clean, axis=0)
+            # Use 80th percentile as the cutoff for peaks
+            peak_threshold = height_percentiles[7]  # 80th percentile
             
-            # Apply Gaussian smoothing to profiles
-            from scipy.ndimage import gaussian_filter1d
-            row_profile_smooth = gaussian_filter1d(row_profile, sigma=3)
-            col_profile_smooth = gaussian_filter1d(col_profile, sigma=3)
+            # Calculate the base range - focus on the green areas
+            # The green areas are typically between 25th and 75th percentiles
+            base_min = height_percentiles[3]  # 25th percentile
+            base_max = height_percentiles[5]  # 75th percentile
             
-            # Progress update
-            self.progress_bar.setValue(40)
+            # Identify base areas (the green regions in original)
+            base_mask = (z_grid_smooth >= base_min) & (z_grid_smooth <= base_max)
             
-            # Function to find grid lines with adaptive parameters
-            from scipy.signal import find_peaks
+            # Dilate the base mask slightly to ensure coverage
+            from scipy.ndimage import binary_dilation
+            base_mask = binary_dilation(base_mask, iterations=1)
             
-            def find_adaptive_grid_lines(profile):
-                """Find grid lines in a profile with adaptive parameters"""
-                # Try different prominence values to get a reasonable number of peaks
-                for prominence_factor in [0.3, 0.2, 0.15, 0.1, 0.05, 0.02]:
-                    prominence = prominence_factor * np.max(profile)
-                    peaks, properties = find_peaks(profile, prominence=prominence)
-                    
-                    # For grid detection, we expect at least 5 lines
-                    if len(peaks) >= 5:
-                        # Check if peaks have regular spacing
-                        peak_diffs = np.diff(peaks)
-                        
-                        # If the spacing is mostly regular, we've found our grid
-                        if np.std(peak_diffs) / np.mean(peak_diffs) < 0.2:
-                            return peaks
-                            
-                # If no good peaks found, try different distance parameter
-                # Estimate line count based on profile length
-                estimated_line_count = max(5, int(len(profile) / 50))
-                min_distance = len(profile) // (estimated_line_count * 2)
-                
-                peaks, _ = find_peaks(profile, distance=min_distance)
-                
-                # If still insufficient results, use a height threshold
-                if len(peaks) < 5:
-                    height_threshold = np.percentile(profile, 75)
-                    peaks, _ = find_peaks(profile, height=height_threshold)
-                    
-                return peaks
+            # Create a depth map focusing only on the base regions
+            base_depth_map = np.copy(z_grid_smooth)
             
-            # Find row and column grid lines
-            row_peaks = find_adaptive_grid_lines(row_profile_smooth)
-            col_peaks = find_adaptive_grid_lines(col_profile_smooth)
+            # Invert the values for the base height map to show deeper areas as darker
+            # Higher values (peaks) correspond to lower depths
+            max_z = np.max(z_grid_smooth)
+            min_z = np.min(z_grid_smooth)
+            base_depth_map = max_z - base_depth_map
             
-            print(f"Found {len(row_peaks)} horizontal grid lines")
-            print(f"Found {len(col_peaks)} vertical grid lines")
+            # Create a consistent mask - we want to show only the base cells
+            # Instead of using NaN, we'll set non-base areas to a specific value
+            non_base_mask = ~base_mask
+            base_depth_map[non_base_mask] = np.min(base_depth_map)
             
-            # Progress update
-            self.progress_bar.setValue(50)
+            # Normalize the base depth map to enhance subtle variations
+            depth_min = np.min(base_depth_map[base_mask])
+            depth_max = np.max(base_depth_map[base_mask])
             
-            # Convert peak indices to physical coordinates
-            row_positions = y_grid[row_peaks]
-            col_positions = x_grid[col_peaks]
+            # Normalize to [0, 1] range for consistent colormapping
+            depth_map_norm = np.copy(base_depth_map)
+            if depth_max > depth_min:
+                depth_map_norm[base_mask] = (base_depth_map[base_mask] - depth_min) / (depth_max - depth_min)
             
-            # Create the grid by generating all intersection points
-            plot_centers = []
-            for y_pos in row_positions:
-                for x_pos in col_positions:
-                    plot_centers.append((x_pos, y_pos))
+            # Set non-base areas to white (1.0) for clean visualization
+            depth_map_norm[non_base_mask] = 1.0
             
-            # Progress update
             self.progress_bar.setValue(60)
             
-            # Create binary grid for later use
-            binary_grid = np.zeros_like(z_grid, dtype=np.int32)
-            
-            for center in plot_centers:
-                x_pos, y_pos = center
-                
-                # Find closest grid indices
-                x_idx = np.argmin(np.abs(x_grid - x_pos))
-                y_idx = np.argmin(np.abs(y_grid - y_pos))
-                
-                # Mark a small area around each plot
-                box_size = 5
-                x_start = max(0, x_idx - box_size)
-                x_end = min(grid_size - 1, x_idx + box_size)
-                y_start = max(0, y_idx - box_size)
-                y_end = min(grid_size - 1, y_idx + box_size)
-                
-                binary_grid[y_start:y_end+1, x_start:x_end+1] = 1
-            
-            # Store results
-            self.binary_grid = binary_grid
-            self.barycenters = plot_centers
-            
-            # Progress update
-            self.progress_bar.setValue(70)
-            
-            # Visualization
+            # Create visualization
             self.figure.clear()
             
-            # Set figure facecolor to black
-            self.figure.set_facecolor('black')
-            
+            # Single full-page plot for the base depth map
             ax = self.figure.add_subplot(111)
-            ax.set_facecolor('black')  # Set axes background to black
             
-            # Normalize height map for visualization
-            z_normalized = (z_smooth - np.min(z_smooth)) / (np.max(z_smooth) - np.min(z_smooth))
-            height_map = z_normalized.T  # Transpose for correct orientation
+            # Create a custom red-based colormap for base depths (more refined)
+            from matplotlib.colors import LinearSegmentedColormap
             
-            # Display height map with improved contrast
-            img = ax.imshow(
-                height_map,
-                cmap='gray',  # Pure grayscale
+            # Create a smoother red gradient from dark to light
+            colors = [(0.7, 0, 0), (0.8, 0.2, 0.2), (0.9, 0.4, 0.4), (1, 0.6, 0.6), (1, 0.9, 0.9)]
+            red_cmap = LinearSegmentedColormap.from_list('RedDepthMap', colors, N=256)
+            
+            # Display the depth map
+            im = ax.imshow(
+                depth_map_norm.T,  # Transpose for correct orientation
+                cmap=red_cmap,
                 origin='lower',
                 extent=[x.min(), x.max(), y.min(), y.max()],
                 aspect='auto',
-                vmin=np.percentile(z_normalized, 10),  # Enhance contrast
-                vmax=np.percentile(z_normalized, 90)
+                interpolation='bicubic'  # Smoother interpolation
             )
             
-            # Progress update
-            self.progress_bar.setValue(80)
+            # Add colorbar
+            colorbar = self.figure.colorbar(im, ax=ax)
+            colorbar.set_label('Profondeur relative de la base', fontsize=12)
             
-            # Plot detected points with red markers
-            if plot_centers:
-                centers_x = [p[0] for p in plot_centers]
-                centers_y = [p[1] for p in plot_centers]
-                
-                ax.scatter(centers_x, centers_y, c='red', marker='o', s=50, edgecolors='white', 
-                            linewidth=1.0, label=f'Plots détectés ({len(plot_centers)})')
-                
-                # Add grid lines to show the detected grid structure
-                for y_pos in row_positions:
-                    ax.axhline(y=y_pos, color='blue', linestyle='--', alpha=0.3)
-                
-                for x_pos in col_positions:
-                    ax.axvline(x=x_pos, color='green', linestyle='--', alpha=0.3)
+            # Configure plot
+            ax.set_title("Carte de profondeur de la base", fontsize=16, fontweight="bold")
+            ax.set_xlabel("X (mm)", fontsize=12)
+            ax.set_ylabel("Y (mm)", fontsize=12)
             
-            # Add information box with better visibility
-            info_text = f"Plots détectés: {len(plot_centers)}\n"
-            info_text += f"Grid Size: {len(col_peaks)}×{len(row_peaks)}\n"
-            info_text += f"Z range: {z_range:.4f} mm"
-            
-            ax.text(0.02, 0.98, info_text, transform=ax.transAxes, verticalalignment='top',
-                    bbox=dict(boxstyle='round', facecolor='white', alpha=0.8), 
-                    fontsize=10, fontweight='bold', color='black')
-            
-            # Set title and labels with white text for black background
-            ax.set_title("Détection de plots avec analyse de grille", fontsize=14, fontweight='bold', color='white')
-            ax.set_xlabel("X (mm)", fontsize=12, color='white')
-            ax.set_ylabel("Y (mm)", fontsize=12, color='white')
-            ax.tick_params(colors='white')
-            
-            # Turn off grid
+            # Clean up the plot - no grid lines for a cleaner look
             ax.grid(False)
             
-            # Add colorbar with appropriate styling for black background
-            cbar = plt.colorbar(img, ax=ax)
-            cbar.set_label('Hauteur', color='white')
-            cbar.ax.yaxis.set_tick_params(color='white')
-            cbar.outline.set_edgecolor('white')
-            plt.setp(plt.getp(cbar.ax.axes, 'yticklabels'), color='white')
+            # Adjust layout for maximum plot area
+            self.figure.tight_layout()
             
-            if plot_centers:
-                legend = ax.legend(loc='lower right')
-                # Set the legend text color to white for black background
-                for text in legend.get_texts():
-                    text.set_color('white')
-                legend.get_frame().set_facecolor('#333333')  # Dark gray background for legend
-            
-            # Force update to ensure black background is applied
+            # Draw the canvas
             self.canvas.draw()
+            
+            # Store the processed data for potential future use
+            self.base_depth_map = depth_map_norm
+            self.base_mask = base_mask
+            
             self.progress_bar.setValue(100)
             QApplication.processEvents()
             
-            # Reset progress bar format after a short delay
+            # Reset progress bar
             QTimer.singleShot(1000, lambda: self.progress_bar.setFormat("%p%"))
             QTimer.singleShot(1500, lambda: self.progress_bar.setValue(0))
-
-            # Display message
-            grid_size = f"{len(col_peaks)}×{len(row_peaks)}"
-            self.statusBar().showMessage(f"Détecté {len(plot_centers)} plots dans une grille {grid_size}")
             
-            return plot_centers
-                    
+            # Update status
+            depth_range_um = (depth_max - depth_min) * 1000  # Convert to micrometers
+            self.statusBar().showMessage(f"Carte des profondeurs générée (variation: {depth_range_um:.2f} µm)")
+            
         except Exception as e:
-            self.statusBar().showMessage(f"Erreur dans la détection: {str(e)}")
+            self.statusBar().showMessage(f"Error generating depth map: {str(e)}")
             import traceback
             traceback.print_exc()
+            self.progress_bar.setValue(0)
+
+    def display_base_surface(self):
+        """Display the STL with peaks removed but wall structures preserved"""
+        if self.stl_mesh is None:
+            self.statusBar().showMessage("Please load an STL file first")
+            return
+            
+        try:
+            # Create progress indicator
+            self.progress_bar.setValue(0)
+            self.progress_bar.setFormat("%p%")
+            QApplication.processEvents()
+            
+            # Extract vertices from the STL mesh
+            vertices = self.stl_mesh.points.reshape(-1, 3)
+            x, y, z = vertices[:, 0], vertices[:, 1], vertices[:, 2]
+            
+            self.progress_bar.setValue(10)
+            
+            # Create a high-resolution grid for better wall preservation
+            grid_size = 400
+            x_grid = np.linspace(x.min(), x.max(), grid_size)
+            y_grid = np.linspace(y.min(), y.max(), grid_size)
+            xx, yy = np.meshgrid(x_grid, y_grid)
+            
+            # Interpolate the height data onto the grid
+            from scipy.interpolate import griddata
+            z_grid = griddata(
+                (x, y), z, 
+                (xx, yy), 
+                method='linear',
+                fill_value=np.nan
+            )
+            
+            # Fill any NaN values with nearest valid points
+            mask = np.isnan(z_grid)
+            if np.any(mask):
+                z_grid_filled = griddata(
+                    (xx[~mask], yy[~mask]), 
+                    z_grid[~mask], 
+                    (xx[mask], yy[mask]), 
+                    method='nearest'
+                )
+                z_grid[mask] = z_grid_filled
+            
+            self.progress_bar.setValue(30)
+            
+            # ======= HEIGHT ANALYSIS FOR WALL/PEAK SEPARATION =======
+            # We need to differentiate between peaks and walls
+            
+            # Apply gentle smoothing to reduce noise
+            z_grid_smooth = gaussian_filter(z_grid, sigma=0.5)
+            
+            # Calculate gradient magnitude to detect edges (walls)
+            from scipy.ndimage import sobel
+            dx = sobel(z_grid_smooth, axis=0)
+            dy = sobel(z_grid_smooth, axis=1)
+            gradient_magnitude = np.sqrt(dx**2 + dy**2)
+            
+            # Normalize gradient magnitude
+            gradient_magnitude = gradient_magnitude / np.max(gradient_magnitude)
+            
+            # Identify potential wall locations (high gradient)
+            wall_threshold = np.percentile(gradient_magnitude, 80)  # Top 20% gradient values
+            potential_walls = gradient_magnitude > wall_threshold
+            
+            self.progress_bar.setValue(50)
+            
+            # ======= HEIGHT THRESHOLDING =======
+            # Analyze height distribution to separate base, walls, and peaks
+            
+            # Calculate height histogram for automatic thresholding
+            hist, bin_edges = np.histogram(z_grid_smooth, bins=100)
+            
+            # Find dominant height modes
+            # First mode is likely the base height
+            base_indices = np.argsort(hist)[-3:]  # Top 3 most common heights
+            
+            # Get the lower percentiles for base height
+            height_percentiles = np.percentile(z_grid_smooth, [5, 25, 50, 75, 95])
+            
+            # Set base height to the 25th percentile
+            base_height = height_percentiles[1]  # 25th percentile
+            
+            # Set wall top height to 75th percentile
+            wall_top_height = height_percentiles[3]  # 75th percentile
+            
+            # Everything above wall_top_height is considered a peak
+            peak_mask = z_grid_smooth > wall_top_height
+            
+            # Create a height-limited surface
+            z_grid_limited = np.copy(z_grid_smooth)
+            
+            # For peak locations, adjust height to wall_top_height, preserving wall structure
+            z_grid_limited[peak_mask] = wall_top_height
+            
+            self.progress_bar.setValue(70)
+            
+            # ======= CREATE MODIFIED MESH =======
+            import pyvista as pv
+            
+            # Create a structured grid from the modified height field
+            grid = pv.StructuredGrid(xx, yy, z_grid_limited)
+            
+            # Convert to a surface
+            surface = grid.extract_surface()
+            
+            # Update 3D visualization
+            self.plotter.clear()
+            
+            # Add modified surface with wireframe to highlight wall structure
+            self.plotter.add_mesh(
+                surface,
+                color='gray',
+                show_edges=True,
+                edge_color='black',
+                lighting=True,
+                opacity=1.0,
+                cmap='viridis',  # Color by height
+                scalar_bar_args={'title': 'Hauteur (mm)'}
+            )
+            
+            # Add axes for reference
+            self.plotter.add_axes(
+                xlabel='X (mm)',
+                ylabel='Y (mm)',
+                zlabel='Z (mm)',
+                line_width=2,
+                labels_off=False
+            )
+            
+            # Reset camera to a good viewing angle
+            self.plotter.camera_position = 'xz'
+            self.plotter.reset_camera()
+            
+            self.progress_bar.setValue(90)
+            
+            # Show statistics about the processing
+            stats_text = f"Hauteur de la base : {base_height:.6f} mm\n"
+            stats_text += f"Hauteur du haut du mur : {wall_top_height:.6f} mm\n"
+            
+            self.plotter.add_text(
+                stats_text,
+                position='upper_left',
+                font_size=12,
+                color='black',
+                shadow=True
+            )
+            
+            self.progress_bar.setValue(100)
+            QApplication.processEvents()
+            
+            # Update status
+            self.statusBar().showMessage("Les pics ont été supprimés tout en préservant les structures des murs")
+            
+            # Reset progress bar
+            QTimer.singleShot(1000, lambda: self.progress_bar.setFormat("%p%"))
+            QTimer.singleShot(1500, lambda: self.progress_bar.setValue(0))
+            
+        except Exception as e:
+            self.statusBar().showMessage(f"Error processing surface: {str(e)}")
+            import traceback
+            traceback.print_exc()
+            self.progress_bar.setValue(0)
+
+    def detect_plots_from_heatmap(self):
+        """
+        Universal plot detection function that works across different image types and resolutions.
+        Auto-detects appropriate parameters for each specific image.
+        """
+        if self.points is None:
+            self.statusBar().showMessage("Please load an STL file first")
+            return
+        
+        try:
+            # Create progress indicator
+            self.progress_bar.setValue(0)
+            self.progress_bar.setFormat("%p%")
+            QApplication.processEvents()
+            
+            # Extract data from the STL
+            points = self.points
+            x, y, z = points[:, 0], points[:, 1], points[:, 2]
+            
+            # Generate a high-resolution grid for the heatmap
+            import numpy as np
+            from scipy.ndimage import gaussian_filter, label, binary_opening, binary_closing
+            from scipy.ndimage import binary_fill_holes, binary_erosion, binary_dilation
+            
+            grid_size = 400  # High resolution for better detection
+            x_grid = np.linspace(x.min(), x.max(), grid_size)
+            y_grid = np.linspace(y.min(), y.max(), grid_size)
+            z_grid = np.zeros((grid_size, grid_size))
+            
+            self.progress_bar.setValue(10)
+            
+            # Fill the grid with maximum Z values
+            for i in range(len(x)):
+                x_idx = np.clip(np.searchsorted(x_grid, x[i]) - 1, 0, grid_size - 1)
+                y_idx = np.clip(np.searchsorted(y_grid, y[i]) - 1, 0, grid_size - 1)
+                z_grid[x_idx, y_idx] = max(z_grid[x_idx, y_idx], z[i])
+                
+            # Apply Gaussian filter to reduce noise
+            z_grid_smoothed = gaussian_filter(z_grid, sigma=1.0)
+            
+            self.progress_bar.setValue(20)
+            
+            # DATA-DRIVEN MULTI-LEVEL ANALYSIS
+            # We'll try multiple approaches and select the best one for the given image
+            
+            # Approach 1: Multiple threshold levels
+            multi_threshold_results = []
+            for percentile in [95, 90, 85, 80, 75, 70, 60]:
+                threshold = np.percentile(z_grid_smoothed, percentile)
+                binary_grid = z_grid_smoothed > threshold
+                
+                # Apply basic morphological operations
+                binary_grid = binary_fill_holes(binary_grid)
+                binary_grid = binary_opening(binary_grid, structure=np.ones((3, 3)))
+                
+                # Label and count
+                labeled_grid, num_components = label(binary_grid)
+                
+                # Store result if we found a reasonable number of components
+                if 1 <= num_components <= 200:
+                    multi_threshold_results.append({
+                        'threshold': threshold,
+                        'percentile': percentile,
+                        'binary_grid': binary_grid.copy(),
+                        'num_components': num_components,
+                        'labeled_grid': labeled_grid
+                    })
+            
+            # Approach 2: Adaptive local thresholding
+            from skimage.filters import threshold_local
+            
+            # Calculate adaptive threshold with different block sizes
+            adaptive_threshold_results = []
+            for block_size in [31, 51, 101]:
+                try:
+                    local_thresh = threshold_local(z_grid_smoothed, block_size=block_size, method='gaussian')
+                    binary_grid = z_grid_smoothed > local_thresh
+                    
+                    # Apply morphological operations
+                    binary_grid = binary_fill_holes(binary_grid)
+                    binary_grid = binary_opening(binary_grid, structure=np.ones((3, 3)))
+                    
+                    # Label and count
+                    labeled_grid, num_components = label(binary_grid)
+                    
+                    # Store result if reasonable
+                    if 1 <= num_components <= 200:
+                        adaptive_threshold_results.append({
+                            'block_size': block_size,
+                            'binary_grid': binary_grid.copy(),
+                            'num_components': num_components,
+                            'labeled_grid': labeled_grid
+                        })
+                except:
+                    # Skip if this fails (can happen with certain image types)
+                    pass
+            
+            self.progress_bar.setValue(40)
+            
+            # AUTO-SELECT BEST APPROACH
+            # First, check if image has very few plots (like image 4)
+            z_range = np.max(z_grid_smoothed) - np.min(z_grid_smoothed)
+            z_std = np.std(z_grid_smoothed)
+            
+            # Calculate histogram of values to detect modes
+            hist, bin_edges = np.histogram(z_grid_smoothed, bins=100)
+            
+            # Simple image with 1-4 clear plots
+            if z_std / z_range > 0.15 and np.max(hist) / np.sum(hist) < 0.4:
+                # Look for a high threshold result with few plots
+                high_thresh_results = [r for r in multi_threshold_results if r['percentile'] >= 85]
+                if high_thresh_results and any(r['num_components'] <= 5 for r in high_thresh_results):
+                    # Use the result with fewest components
+                    best_result = min(high_thresh_results, key=lambda r: r['num_components'] if r['num_components'] > 0 else 999)
+                    binary_grid = best_result['binary_grid']
+                    labeled_grid = best_result['labeled_grid']
+                    threshold = best_result['threshold']
+                else:
+                    # Default to a high threshold
+                    threshold = np.percentile(z_grid_smoothed, 90)
+                    binary_grid = z_grid_smoothed > threshold
+                    binary_grid = binary_fill_holes(binary_grid)
+                    binary_grid = binary_opening(binary_grid, structure=np.ones((3, 3)))
+                    labeled_grid, _ = label(binary_grid)
+            
+            # Regular grid of plots (like image 1 - many plots in grid pattern)
+            elif len(multi_threshold_results) > 0:
+                # For regular grids, prefer results with more plots (but not too many)
+                filtered_results = [r for r in multi_threshold_results if r['num_components'] >= 40]
+                if filtered_results:
+                    best_result = filtered_results[0]  # Pick the highest threshold that gives enough plots
+                else:
+                    # If no results have 40+ plots, pick the one with most plots
+                    best_result = max(multi_threshold_results, key=lambda r: r['num_components'])
+                
+                binary_grid = best_result['binary_grid']
+                labeled_grid = best_result['labeled_grid']
+                threshold = best_result['threshold']
+                
+                # Apply stronger opening to clean up grid plots
+                binary_grid = binary_opening(binary_grid, structure=np.ones((4, 4)))
+                labeled_grid, _ = label(binary_grid)
+            
+            # Fallback for other cases - choose result with moderate component count
+            elif adaptive_threshold_results:
+                # Sort by component count and pick middle one
+                sorted_results = sorted(adaptive_threshold_results, key=lambda r: r['num_components'])
+                best_result = sorted_results[len(sorted_results)//2]
+                binary_grid = best_result['binary_grid']
+                labeled_grid = best_result['labeled_grid']
+                threshold = 0  # Adaptive threshold doesn't have a single value
+            
+            # Last resort fallback
+            else:
+                threshold = np.percentile(z_grid_smoothed, 80)
+                binary_grid = z_grid_smoothed > threshold
+                binary_grid = binary_fill_holes(binary_grid)
+                binary_grid = binary_opening(binary_grid, structure=np.ones((3, 3)))
+                labeled_grid, _ = label(binary_grid)
+            
+            self.progress_bar.setValue(60)
+            
+            # SHAPE ANALYSIS TO FILTER COMPONENTS
+            self.barycenters = []
+            valid_plot_masks = []
+            
+            # Count total components and get size distribution
+            _, num_components = label(binary_grid)
+            if num_components == 0:
+                # No components found - try a lower threshold as a last resort
+                threshold = np.percentile(z_grid_smoothed, 60)
+                binary_grid = z_grid_smoothed > threshold
+                binary_grid = binary_fill_holes(binary_grid)
+                labeled_grid, num_components = label(binary_grid)
+            
+            # Get sizes of all components
+            component_sizes = []
+            for i in range(1, num_components + 1):
+                component_mask = labeled_grid == i
+                component_sizes.append(np.sum(component_mask))
+            
+            # No components found
+            if not component_sizes:
+                # Default to showing whatever we have
+                self.binary_grid = binary_grid
+                self.progress_bar.setValue(100)
+                QApplication.processEvents()
+                # Reset progress bar format after a short delay
+                QTimer.singleShot(1000, lambda: self.progress_bar.setFormat("%p%"))
+                QTimer.singleShot(1500, lambda: self.progress_bar.setValue(0))
+                self.statusBar().showMessage(f"Aucun plot détecté")
+                
+                # Visualization with empty results
+                self.figure.clear()
+                ax = self.figure.add_subplot(111)
+                ax.imshow(
+                    binary_grid.T,
+                    cmap='gray',
+                    origin='lower',
+                    extent=[x.min(), x.max(), y.min(), y.max()],
+                    aspect='auto'
+                )
+                ax.set_title(f"Plot détecté: 0", fontsize=14, fontweight="bold")
+                ax.set_xlabel("X (mm)", fontsize=12)
+                ax.set_ylabel("Y (mm)", fontsize=12)
+                self.figure.tight_layout()
+                self.canvas.draw()
+                return
+            
+            # Calculate statistics for adaptive filtering
+            median_size = np.median(component_sizes)
+            mean_size = np.mean(component_sizes)
+            std_size = np.std(component_sizes)
+            
+            # Adjust min size based on distribution
+            if num_components <= 5:
+                # For very few components, use a very small min size
+                min_plot_size = max(5, int(median_size * 0.1))
+            elif num_components > 80:
+                # For many components, use a stricter threshold
+                min_plot_size = max(20, int(median_size * 0.4))
+            else:
+                # Default case
+                min_plot_size = max(15, int(median_size * 0.25))
+            
+            # Process each component
+            for i in range(1, num_components + 1):
+                plot_coords = np.where(labeled_grid == i)
+                plot_size = len(plot_coords[0])
+                
+                # Skip small noise
+                if plot_size < min_plot_size:
+                    continue
+                
+                # Temporary mask for this component
+                temp_mask = np.zeros_like(binary_grid, dtype=bool)
+                temp_mask[plot_coords] = True
+                
+                # For larger images with many components, apply shape criteria
+                if num_components > 10 and plot_size > 50:
+                    # Calculate perimeter
+                    dilated = binary_dilation(temp_mask, structure=np.ones((3,3)))
+                    boundary = dilated & ~temp_mask
+                    perimeter = np.sum(boundary)
+                    
+                    # Calculate compactness
+                    if perimeter > 0:
+                        compactness = 4 * np.pi * plot_size / (perimeter ** 2)
+                    else:
+                        compactness = 0
+                    
+                    # Calculate aspect ratio
+                    y_indices, x_indices = plot_coords
+                    if len(y_indices) > 0 and len(x_indices) > 0:
+                        min_y, max_y = np.min(y_indices), np.max(y_indices)
+                        min_x, max_x = np.min(x_indices), np.max(x_indices)
+                        height = max_y - min_y + 1
+                        width = max_x - min_x + 1
+                        aspect_ratio = max(height / max(1, width), width / max(1, height))
+                    else:
+                        aspect_ratio = 999
+                    
+                    # Skip irregular objects
+                    if num_components > 50:  # Stricter for images with many components
+                        if compactness < 0.3 or aspect_ratio > 3.0:
+                            continue
+                    else:  # More lenient for images with fewer components
+                        if compactness < 0.2 or aspect_ratio > 4.0:
+                            continue
+                
+                # Calculate centroid
+                centroid_x = np.mean(plot_coords[0])
+                centroid_y = np.mean(plot_coords[1])
+                
+                # Convert to physical coordinates
+                physical_x = x_grid[int(centroid_x)] if centroid_x < len(x_grid) else x_grid[-1]
+                physical_y = y_grid[int(centroid_y)] if centroid_y < len(y_grid) else y_grid[-1]
+                
+                self.barycenters.append((physical_x, physical_y))
+                valid_plot_masks.append(temp_mask)
+            
+            self.progress_bar.setValue(80)
+            
+            # Recreate binary grid with only valid plots
+            if valid_plot_masks:
+                binary_grid = np.zeros_like(binary_grid, dtype=bool)
+                for mask in valid_plot_masks:
+                    binary_grid = binary_grid | mask
+            
+            # Store the final binary grid
+            self.binary_grid = binary_grid
+            
+            # Visualize the detection results
+            self.figure.clear()
+            ax = self.figure.add_subplot(111)
+            
+            # Plot the binary detection map
+            ax.imshow(
+                binary_grid.T,  # Transpose for correct orientation
+                cmap='gray',    # Use grayscale colormap (white plots on black background)
+                origin='lower',
+                extent=[x.min(), x.max(), y.min(), y.max()],
+                aspect='auto'
+            )
+            
+            # Mark detected plot centroids with red crosses
+            centroid_x = [p[0] for p in self.barycenters]
+            centroid_y = [p[1] for p in self.barycenters]
+            ax.scatter(centroid_x, centroid_y, color='red', marker='x', s=30)
+            
+            # Add grid
+            ax.grid(True, linestyle='--', alpha=0.3, color='blue')
+            
+            # Add title and labels
+            ax.set_title(f"Detected Plots: {len(self.barycenters)}", fontsize=14, fontweight="bold")
+            ax.set_xlabel("X (mm)", fontsize=12)
+            ax.set_ylabel("Y (mm)", fontsize=12)
+            
+            # Add detection stats
+            if isinstance(threshold, (int, float)):
+                threshold_text = f"{threshold:.4f}"
+            else:
+                threshold_text = "Adaptive"
+                
+            stats_text = f"Détecté {len(self.barycenters)} plots\n"
+            stats_text += f"Seuil: {threshold_text}\n"
+            stats_text += f"Taille de la grille: {grid_size}x{grid_size}"
+            ax.text(
+                0.02, 0.02, stats_text,
+                transform=ax.transAxes,
+                fontsize=10,
+                bbox=dict(facecolor='white', alpha=0.7, boxstyle="round,pad=0.5", edgecolor='black')
+            )
+            
+            self.figure.tight_layout()
+            self.canvas.draw()
+            
+            # No 3D visualization - as requested
+            
             self.progress_bar.setValue(100)
             QApplication.processEvents()
             # Reset progress bar format after a short delay
             QTimer.singleShot(1000, lambda: self.progress_bar.setFormat("%p%"))
             QTimer.singleShot(1500, lambda: self.progress_bar.setValue(0))
-            return []
-
+            
+            self.statusBar().showMessage(f"Detected {len(self.barycenters)} plots")
+            
+            # Calculate and store the scale for later use in measurements
+            if len(self.barycenters) > 1:
+                # Calculate distances between adjacent plots
+                distances = []
+                sorted_by_x = sorted(self.barycenters, key=lambda p: p[0])
+                for i in range(len(sorted_by_x) - 1):
+                    dist = np.sqrt((sorted_by_x[i+1][0] - sorted_by_x[i][0])**2 + 
+                                  (sorted_by_x[i+1][1] - sorted_by_x[i][1])**2)
+                    distances.append(dist)
+                
+                if distances:
+                    # Use the median of distances as the pitch
+                    pitch = np.median(distances)  # Use median for robustness
+                    self.scale_x = pitch / 0.2  # Assuming 0.2mm is the reference pitch
+                
+        except Exception as e:
+            self.statusBar().showMessage(f"Error in plot detection: {str(e)}")
+            import traceback
+            traceback.print_exc()
+            # Reset progress
+            self.progress_bar.setValue(100)
+            QApplication.processEvents()
+            QTimer.singleShot(1000, lambda: self.progress_bar.setFormat("%p%"))
+            QTimer.singleShot(1500, lambda: self.progress_bar.setValue(0))
+        
     def detect_levels(self):
         """Improved grid detection to identify X and Y levels that align with detected plots"""
         if self.binary_grid is None or self.points is None:
@@ -946,12 +1362,8 @@ class UnifiedInterface(QMainWindow):
             self.progress_bar.setValue(20)
 
             # STEP 1: Identify unique X and Y coordinates from barycenters
-            # This is the key improvement - use the actual detected plot positions
-            # to determine the grid lines
-            
-            # Use a clustering approach to identify unique coordinates
             # Function to cluster nearby values
-            def cluster_coordinates(coords, tolerance=0.01):
+            def cluster_coordinates(coords, tolerance=0.005):
                 if not coords:
                     return []
                     
@@ -993,7 +1405,6 @@ class UnifiedInterface(QMainWindow):
             # For each unique X coordinate, create a vertical line (x = ay + b)
             for x_coord in unique_x:
                 # For a vertical line, a=0, b=x_coord
-                # Note: For vertical lines, we use x = ay + b format where a=0
                 x_levels.append((0, x_coord))
             
             self.progress_bar.setValue(60)
@@ -1016,36 +1427,29 @@ class UnifiedInterface(QMainWindow):
 
             self.progress_bar.setValue(80)
             
-            # VISUALIZATION SECTION - Simplified approach
-            # First, clear the figure and set up black background
+            # VISUALIZATION SECTION - Using axhline and axvline for SINGLE LINES
             self.figure.clear()
             ax = self.figure.add_subplot(111)
             ax.set_facecolor('black')
             self.figure.patch.set_facecolor('black')
 
-            # Plot Y levels (horizontal blue lines)
-            x_range = np.linspace(self.points[:, 0].min(), self.points[:, 0].max(), 100)
-            for i, (a, b) in enumerate(y_levels):
-                y_values = np.ones_like(x_range) * b  # Constant y = b
-                ax.plot(
-                    x_range,
-                    y_values,
-                    linestyle="-",
-                    color="blue",
-                    linewidth=2.5,
-                )
+            # Get data bounds
+            x_min, x_max = self.points[:, 0].min(), self.points[:, 0].max()
+            y_min, y_max = self.points[:, 1].min(), self.points[:, 1].max()
+            
+            # Set the axes limits
+            ax.set_xlim(x_min, x_max)
+            ax.set_ylim(y_min, y_max)
+
+            # Plot Y levels (horizontal blue lines) - Using axhline for EACH LEVEL
+            for a, b in y_levels:
+                # b is the y-coordinate
+                ax.axhline(y=b, color='blue', linewidth=2.5)
                 
-            # Plot X levels (vertical green lines)
-            y_range = np.linspace(self.points[:, 1].min(), self.points[:, 1].max(), 100)
-            for i, (a, b) in enumerate(x_levels):
-                x_values = np.ones_like(y_range) * b  # Constant x = b
-                ax.plot(
-                    x_values,
-                    y_range,
-                    linestyle="-",
-                    color="green",
-                    linewidth=2.5,
-                )
+            # Plot X levels (vertical green lines) - Using axvline for EACH LEVEL  
+            for a, b in x_levels:
+                # b is the x-coordinate
+                ax.axvline(x=b, color='green', linewidth=2.5)
 
             # Plot the barycenters (the plots)
             ax.scatter(
