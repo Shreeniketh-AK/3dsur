@@ -2,10 +2,11 @@ import sys
 import numpy as np
 import cv2
 from stl import mesh
-import re  # Add this for regular expression support
+import re 
 from scipy.ndimage import gaussian_filter, median_filter 
 from scipy.ndimage import gaussian_filter1d, binary_erosion, binary_dilation
-from scipy.ndimage import label, center_of_mass
+from scipy.ndimage import label
+from mpl_toolkits.mplot3d import Axes3D
 from PyQt5.QtWidgets import (
     QApplication,
     QMainWindow,
@@ -34,13 +35,14 @@ from PyQt5.QtWidgets import (
   
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QSize, QTimer
+from PyQt5.QtGui import QColor
 from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 import matplotlib.pyplot as plt
+from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 import pyvista as pv
 from pyvistaqt import QtInteractor
 import math
-from scipy.ndimage import gaussian_filter
 from scipy.signal import find_peaks
 from scipy.fft import fft, fftfreq
 from scipy.interpolate import griddata
@@ -54,18 +56,147 @@ try:
     TRIMESH_AVAILABLE = True
 except ImportError:
     TRIMESH_AVAILABLE = False
-    print("Warning: trimesh not available. Some tilt correction features may be limited.")
+    print("Attention : Trimesh n'est pas disponible. Certaines fonctionnalités de correction d'inclinaison peuvent être limitées.")
+from matplotlib.lines import Line2D
 
+class InteractiveGridPlot:
+        
+    def __init__(self, main_window):
+        self.main_window = main_window
+        self.hover_annotation = None
+        self.line_objects = {} 
+        
+    def setup_interactive_plot(self, ax, detected_levels, centers_x, centers_y):
+        
+        self.ax = ax
 
-class PeakAnalysisDialog(QDialog):
-    """Dialog for 3D peak analysis"""
+        self.line_objects.clear()
 
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("Analyse de pics")
-        self.setGeometry(200, 200, 600, 400)
-        self.setStyleSheet(
-            """
+        x, y, z = self.main_window._get_stl_points()
+        x_min, x_max = x.min(), x.max()
+        y_min, y_max = y.min(), y.max()
+        
+        # Tracer les niveaux Y
+        for i, (a, b) in enumerate(detected_levels["y_levels"]):
+            line = ax.axhline(y=b, color='blue', linewidth=2.5, picker=True, pickradius=5)
+            line_info = {
+                'type': 'y_level',
+                'index': i,
+                'level_text': f"Ligne en Y {i+1}: A={a:.2f}, B={b:.2f}",
+                'a': a,
+                'b': b,
+                'color': 'blue'
+            }
+            self.line_objects[line] = line_info
+            
+        # # Tracer les niveaux X
+        for i, (a, b) in enumerate(detected_levels["x_levels"]):
+            line = ax.axvline(x=b, color='green', linewidth=2.5, picker=True, pickradius=5)
+            line_info = {
+                'type': 'x_level',
+                'index': i,
+                'level_text': f"Ligne en X {i+1}: A={a:.2f}, B={b:.2f}",
+                'a': a,
+                'b': b,
+                'color': 'green'
+            }
+            self.line_objects[line] = line_info
+
+        # Tracer les lignes médianes Y
+        for i, (a, b) in enumerate(detected_levels["median_y_levels"]):
+            line = ax.axhline(y=b, color='violet', linewidth=3, alpha=0.8, picker=True, pickradius=5)
+            line_info = {
+                'type': 'median_y',
+                'index': i,
+                'level_text': f"Ligne médiane Y {i+1}: A={a:.2f}, B={b:.2f}",
+                'a': a,
+                'b': b,
+                'color': 'violet'
+            }
+            self.line_objects[line] = line_info
+
+        # Tracer les lignes médianes X
+        for i, (a, b) in enumerate(detected_levels["median_x_levels"]):
+            line = ax.axvline(x=b, color='orange', linewidth=3, alpha=0.8, picker=True, pickradius=5)
+            line_info = {
+                'type': 'median_x',
+                'index': i,
+                'level_text': f"Ligne médiane X {i+1}: A={a:.2f}, B={b:.2f}",
+                'a': a,
+                'b': b,
+                'color': 'orange'
+            }
+            self.line_objects[line] = line_info
+
+        # Tracer les barycentres des plots
+        ax.scatter(
+            centers_x, 
+            centers_y, 
+            color="red", 
+            s=60, 
+            label="Barycentres de plots"
+        )
+
+        self.main_window.canvas.mpl_connect('motion_notify_event', self.on_hover)
+        self.main_window.canvas.mpl_connect('button_press_event', self.on_click)
+        
+    def on_hover(self, event):
+        if event.inaxes != self.ax:
+            if self.hover_annotation:
+                self.hover_annotation.remove()
+                self.hover_annotation = None
+                self.main_window.canvas.draw_idle()
+            return
+
+        for line, line_info in self.line_objects.items():
+            if line.contains(event)[0]:
+                if self.hover_annotation:
+                    self.hover_annotation.remove()
+
+                self.hover_annotation = self.ax.annotate(
+                    line_info['level_text'],
+                    xy=(event.xdata, event.ydata),
+                    xytext=(10, 10),
+                    textcoords='offset points',
+                    bbox=dict(boxstyle='round,pad=0.5', fc=line_info['color'], alpha=0.7),
+                    arrowprops=dict(arrowstyle='->', connectionstyle='arc3,rad=0'),
+                    fontsize=10,
+                    color='white',
+                    weight='bold'
+                )
+                self.main_window.canvas.draw_idle()
+                return
+
+        if self.hover_annotation:
+            self.hover_annotation.remove()
+            self.hover_annotation = None
+            self.main_window.canvas.draw_idle()
+            
+    def on_click(self, event):
+        if event.inaxes != self.ax:
+            return
+
+        for line, line_info in self.line_objects.items():
+            if line.contains(event)[0]:
+                level_text = line_info['level_text']
+
+                for i in range(self.main_window.level_combo.count()):
+                    if level_text in self.main_window.level_combo.itemText(i):
+                        self.main_window.level_combo.setCurrentIndex(i)
+                        break
+
+                self.open_signal_window(line_info)
+                break
+                
+    def open_signal_window(self, line_info):
+        from PyQt5.QtWidgets import QDialog, QVBoxLayout, QLabel
+        from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
+        from matplotlib.figure import Figure
+
+        dialog = QDialog(self.main_window)
+        dialog.setWindowTitle(f"Signal - {line_info['level_text']}")
+        dialog.setGeometry(300, 300, 800, 600)
+        dialog.setStyleSheet("""
             QDialog {
                 background-color: #f5f5f5;
             }
@@ -73,92 +204,74 @@ class PeakAnalysisDialog(QDialog):
                 font-weight: bold;
                 font-size: 12px;
             }
-            QTableWidget {
-                gridline-color: #d0d0d0;
-                alternate-background-color: #f0f0f0;
-            }
-            QPushButton {
-                background-color: #4a86e8;
-                color: white;
-                border-radius: 4px;
-                padding: 6px;
-                font-weight: bold;
-            }
-            QPushButton:hover {
-                background-color: #3a76d8;
-            }
-        """
-        )
+        """)
+        
+        layout = QVBoxLayout(dialog)
 
-        layout = QVBoxLayout()
-        self.setLayout(layout)
+        figure = Figure(figsize=(10, 6), dpi=100)
+        canvas = FigureCanvas(figure)
+        layout.addWidget(canvas)
 
-        self.corrected_grid = None  # Store tilt-corrected grid
+        self.plot_signal_in_window(figure, line_info)
 
-        # Base height label
-        self.base_height_label = QLabel("Hauteur de la base : ")
-        layout.addWidget(self.base_height_label)
+        dialog.exec_()
 
-        # Number of peaks label
-        self.peaks_count_label = QLabel("Nombre de pics détectés : ")
-        layout.addWidget(self.peaks_count_label)
+    def plot_signal_in_window(self, figure, line_info):
+        try:
+            level_text = line_info['level_text']
+            mode, a, b = self.main_window._parse_level_text(level_text)
 
-        # Peak details table
-        self.peak_table = QTableWidget()
-        self.peak_table.setAlternatingRowColors(True)
-        self.peak_table.setColumnCount(4)
-        self.peak_table.setHorizontalHeaderLabels(
-            ["Pic n°", "Hauteur (µm)", "Longueur du sommet (µm)", "Position (X, Y)"]
-        )
-        layout.addWidget(self.peak_table)
+            axis_values, z_signal, axis_label = self.main_window._generate_signal_data(mode, a, b)
 
-        # Close button
-        close_btn = QPushButton("Fermer")
-        close_btn.clicked.connect(self.close)
-        layout.addWidget(close_btn)
+            if len(z_signal) > 5:
+                z_signal = gaussian_filter1d(z_signal, sigma=0.5)
 
-    def update_analysis(self, surface_analyzer):
-        """Update UI with peak analysis results"""
-        # Get peak detection data
-        results = surface_analyzer.detect_peaks_and_base()
-        peaks = results["peaks"]
-        base_height = results["base_height"]
+            ax = figure.add_subplot(111)
+            ax.set_facecolor('white')
+            figure.patch.set_facecolor('white')
 
-        # Update base height
-        base_height_um = base_height * surface_analyzer.scale_x * 1000
-        self.base_height_label.setText(f"Hauteur de la base : {base_height_um:.4f} µm")
+            for spine in ax.spines.values():
+                spine.set_visible(False)
 
-        # Update peaks count
-        self.peaks_count_label.setText(f"Nombre de pics détectés : {len(peaks)}")
+            ax.plot(axis_values, z_signal, color=line_info['color'], linewidth=2.0, alpha=0.9)
 
-        # Clear and populate peak table
-        self.peak_table.setRowCount(len(peaks))
-        for i, peak_data in enumerate(peaks):
-            height_um = peak_data["height"] * surface_analyzer.scale_x * 1000
-            top_length_um = (
-                peak_data.get("top_length", 0) * surface_analyzer.scale_x * 1000
-            )
-            position = peak_data.get("position", (0, 0))
+            ax.grid(True, linestyle='-', alpha=0.15, color='lightgray')
 
-            self.peak_table.setItem(i, 0, QTableWidgetItem(str(i)))
-            self.peak_table.setItem(i, 1, QTableWidgetItem(f"{height_um:.4f}"))
-            self.peak_table.setItem(i, 2, QTableWidgetItem(f"{top_length_um:.4f}"))
-            self.peak_table.setItem(
-                i, 3, QTableWidgetItem(f"({position[0]:.4f}, {position[1]:.4f})")
-            )
+            if len(axis_values) > 1:
+                axis_range = axis_values.max() - axis_values.min()
+                z_range = z_signal.max() - z_signal.min()
+                
+                ax.set_xlim(axis_values.min() - axis_range*0.02, 
+                        axis_values.max() + axis_range*0.02)
+                
+                if z_range > 0:
+                    ax.set_ylim(z_signal.min() - z_range*0.1, 
+                            z_signal.max() + z_range*0.1)
 
-        self.peak_table.resizeColumnsToContents()
+            ax.tick_params(axis='both', which='major', labelsize=11, colors='black')
 
+            ax.set_xlabel(axis_label, fontsize=12, fontweight='bold', color='black')
+            ax.set_ylabel("Z (µm)", fontsize=12, fontweight='bold', color='black')
+
+            ax.set_title(f"Signal : {line_info['level_text']}", fontsize=14, fontweight='bold', color=line_info['color'])
+
+            figure.tight_layout(pad=1.0)
+            
+        except Exception as e:
+            ax = figure.add_subplot(111)
+            ax.text(0.5, 0.5, f"Erreur lors de la génération du signal :\n{str(e)}", 
+                ha='center', va='center', transform=ax.transAxes,
+                fontsize=12, color='red',
+                bbox=dict(facecolor='white', alpha=0.8, boxstyle="round,pad=0.5"))
+            ax.set_title("Erreur de signal", fontsize=14, fontweight='bold', color='red')
 
 class UnifiedInterface(QMainWindow):
-    """Main application window with improved UI and plot detection"""
 
     def __init__(self):
         super().__init__()
         self.setWindowTitle("3DSurf")
         self.setGeometry(50, 50, 1800, 1000)
 
-        # Initialize attributes
         self.stl_mesh = None
         self.detected_levels = []
         self.points = None
@@ -173,14 +286,15 @@ class UnifiedInterface(QMainWindow):
         self.barycenters = []
         self.peaks = []
         self.cavities = []
-        self.scale_x = 1.0  # Default scale
+        self.scale_x = 1.0 
+        self.stored_heights = {}      
+        self.stored_distances = {}    
+        self.stored_widths = {}       
+        self.stored_angles = {}       
 
-        # Initialize UI
         self.setup_ui()
 
     def setup_ui(self):
-        """Create the main UI layout with dropdown menus and fixed top progress bar"""
-        # Set application style
         self.setStyleSheet(
             """
             QMainWindow {
@@ -250,17 +364,14 @@ class UnifiedInterface(QMainWindow):
             """
         )
 
-        # Create central widget
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
         main_layout = QVBoxLayout(central_widget)
-        main_layout.setSpacing(5)  # Reduce spacing
-        main_layout.setContentsMargins(5, 5, 5, 5)  # Reduce margins
+        main_layout.setSpacing(5) 
+        main_layout.setContentsMargins(5, 5, 5, 5)
 
-        # Top bar with import, detection, and progress bar
         top_bar = QHBoxLayout()
-        
-        # Import button
+
         self.import_button = QPushButton("Importer STL")
         self.import_button.setIcon(self.style().standardIcon(QStyle.SP_DialogOpenButton))
         self.import_button.clicked.connect(self.import_stl)
@@ -271,24 +382,21 @@ class UnifiedInterface(QMainWindow):
         self.show_heatmap_button.clicked.connect(self.show_heatmap_without_peaks)
         top_bar.addWidget(self.show_heatmap_button)
 
-        # Add a button for displaying the base surface
         self.show_base_button = QPushButton("Afficher surface de base")
         self.show_base_button.setIcon(self.style().standardIcon(QStyle.SP_FileDialogContentsView))
         self.show_base_button.clicked.connect(self.display_base_surface)
         top_bar.addWidget(self.show_base_button)
 
-        # Add tilt correction button
         self.tilt_correction_button = QPushButton("Corriger l'inclinaison")
         self.tilt_correction_button.setIcon(self.style().standardIcon(QStyle.SP_DialogResetButton))
         self.tilt_correction_button.clicked.connect(self.apply_tilt_correction)
         top_bar.addWidget(self.tilt_correction_button)
-        
-    # In the setup_ui method, modify the button connection:
+
         self.detect_plots_button = QPushButton("Détecter les plots")
         self.detect_plots_button.setIcon(self.style().standardIcon(QStyle.SP_FileDialogDetailedView))
         self.detect_plots_button.clicked.connect(self.detect_plots_from_heatmap)
         top_bar.addWidget(self.detect_plots_button)
-    # Progress bar
+
         self.progress_bar = QProgressBar()
         self.progress_bar.setTextVisible(True)
         self.progress_bar.setRange(0, 100)
@@ -306,13 +414,11 @@ class UnifiedInterface(QMainWindow):
                 width: 10px;
             }
         """)
-        top_bar.addWidget(self.progress_bar, 1)  # Give progress bar stretch factor
+        top_bar.addWidget(self.progress_bar, 1)
         main_layout.addLayout(top_bar)
 
-        # Add splitter for displaying the graphs of 2D and 3D side by side
         splitter = QSplitter(Qt.Horizontal)
 
-        # 3D visualization area - Increase size
         plotter_frame = QFrame()
         plotter_frame.setFrameStyle(QFrame.StyledPanel | QFrame.Raised)
         plotter_layout = QVBoxLayout(plotter_frame)
@@ -330,70 +436,60 @@ class UnifiedInterface(QMainWindow):
         plotter_layout.addWidget(plotter_label)
         plotter_layout.addWidget(self.plotter.interactor, stretch=1)
 
-        # 2D visualization area - Increase size
         viz_frame = QFrame()
         viz_frame.setFrameStyle(QFrame.StyledPanel | QFrame.Raised)
         viz_layout = QVBoxLayout(viz_frame)
         viz_layout.setContentsMargins(0, 0, 0, 0)
         viz_layout.setSpacing(0)
 
-        viz_label = QLabel("Analyse 2D")
-        viz_label.setAlignment(Qt.AlignCenter)
-        viz_label.setStyleSheet(
+        self.viz_label = QLabel("Analyse 2D")
+        self.viz_label.setAlignment(Qt.AlignCenter)
+        self.viz_label.setStyleSheet(
             "font-size: 14px; font-weight: bold; background-color: #4a86e8; color: white; padding: 4px;"
         )
 
-        # Increase figure size for better visualization
         self.figure = Figure(figsize=(12, 8), dpi=100)
         self.canvas = FigureCanvas(self.figure)
 
-        viz_layout.addWidget(viz_label)
+        viz_layout.addWidget(self.viz_label)
         viz_layout.addWidget(self.canvas, stretch=1)
 
         splitter.addWidget(plotter_frame)
         splitter.addWidget(viz_frame)
 
-        # Set initial sizes to make visualization areas larger
         splitter.setSizes([900, 900])
-        main_layout.addWidget(splitter, stretch=20)  # Increased stretch to make visualization area larger
+        main_layout.addWidget(splitter, stretch=20)
 
-        # Level selection area
         level_layout = QHBoxLayout()
         self.levels_label = QLabel("Niveaux détectés :")
         self.level_combo = QComboBox()
         self.level_combo.setFixedHeight(25)
         level_layout.addWidget(self.levels_label)
-        level_layout.addWidget(self.level_combo, 1)  # Give combo box stretch factor
+        level_layout.addWidget(self.level_combo, 1) 
         main_layout.addLayout(level_layout)
-        # Create dropdown controls layout 
         dropdown_layout = QHBoxLayout()
         dropdown_layout.setSpacing(5)
 
-        # Grid action
         self.detect_grid_button = QPushButton("Détecter Grille", self)
         self.detect_grid_button.clicked.connect(self.detect_levels)
         self.detect_grid_button.setFixedWidth(100)
         dropdown_layout.addWidget(self.detect_grid_button)
         
-        # === SIGNAL ANALYSIS DROPDOWN ===
+        self.interactive_grid = InteractiveGridPlot(self)
         self.signal_menu = QMenu()
-        
-        # View Signal action
+
         view_signal_action = QAction("Afficher le signal", self)
         view_signal_action.triggered.connect(self.view_signal)
         self.signal_menu.addAction(view_signal_action)
-        
-        # Apply Filter action
+
         apply_filter_action = QAction("Appliquer le filtre", self)
         apply_filter_action.triggered.connect(self.apply_filter)
         self.signal_menu.addAction(apply_filter_action)
-        
-        # Analyze Periodicity action
+
         analyze_fft_action = QAction("Analyser la périodicité (FFT)", self)
         analyze_fft_action.triggered.connect(self.analyze_periodicity)
         self.signal_menu.addAction(analyze_fft_action)
-        
-        # Signal Analysis dropdown button
+
         self.signal_button = QToolButton()
         self.signal_button.setText("Analyse du signal")
         self.signal_button.setPopupMode(QToolButton.InstantPopup)
@@ -401,25 +497,24 @@ class UnifiedInterface(QMainWindow):
         self.signal_button.setFixedHeight(30)
         dropdown_layout.addWidget(self.signal_button)
 
-        # === MEASUREMENTS DROPDOWN ===
         self.measurements_menu = QMenu()
-        
-        # Calculate Heights action
+
         calc_heights_action = QAction("Calculer les hauteurs de pic", self)
         calc_heights_action.triggered.connect(self.calculate_heights)
         self.measurements_menu.addAction(calc_heights_action)
-        
-        # Calculate Distances action
+
         calc_distances_action = QAction("Calculer les distances des plots", self)
-        calc_distances_action.triggered.connect(self.view_profile_2)
+        calc_distances_action.triggered.connect(self.calculate_distances)
         self.measurements_menu.addAction(calc_distances_action)
-        
-        # Calculate Widths action
+
         calc_widths_action = QAction("Calculer la largeur des plots", self)
-        calc_widths_action.triggered.connect(self.show_derivative)
+        calc_widths_action.triggered.connect(self.calculate_widths)
         self.measurements_menu.addAction(calc_widths_action)
-        
-        # Measurements dropdown button
+
+        detect_slopes_action = QAction("Calculer les angles", self)
+        detect_slopes_action.triggered.connect(self.calculate_angles)
+        self.measurements_menu.addAction(detect_slopes_action)
+
         self.measurements_button = QToolButton()
         self.measurements_button.setText("Mesures")
         self.measurements_button.setPopupMode(QToolButton.InstantPopup)
@@ -427,25 +522,24 @@ class UnifiedInterface(QMainWindow):
         self.measurements_button.setFixedHeight(30)
         dropdown_layout.addWidget(self.measurements_button)
 
-        # === SUMMARY DROPDOWN ===
         self.summary_menu = QMenu()
-        
-        # Show Heights action
+
         show_heights_action = QAction("Afficher toutes les hauteurs", self)
         show_heights_action.triggered.connect(self.show_all_heights)
         self.summary_menu.addAction(show_heights_action)
-        
-        # Show Distances action
+
         show_distances_action = QAction("Afficher toutes les distances", self)
         show_distances_action.triggered.connect(self.show_all_distances)
         self.summary_menu.addAction(show_distances_action)
-        
-        # Show Widths action
+
         show_widths_action = QAction("Afficher toutes les largeurs", self)
         show_widths_action.triggered.connect(self.show_all_widths)
         self.summary_menu.addAction(show_widths_action)
-        
-        # Summary dropdown button
+
+        show_angles_action = QAction("Afficher tous les angles", self)
+        show_angles_action.triggered.connect(self.show_all_angles)
+        self.summary_menu.addAction(show_angles_action)
+
         self.summary_button = QToolButton()
         self.summary_button.setText("Analyses récapitulatives")
         self.summary_button.setPopupMode(QToolButton.InstantPopup)
@@ -453,51 +547,12 @@ class UnifiedInterface(QMainWindow):
         self.summary_button.setFixedHeight(30)
         dropdown_layout.addWidget(self.summary_button)
 
-        # === ADVANCED ANALYSIS DROPDOWN ===
-        self.advanced_menu = QMenu()
-        
-        # Detect Slopes action
-        detect_slopes_action = QAction("Detecter les pentes", self)
-        detect_slopes_action.triggered.connect(self.plot_lines)
-        self.advanced_menu.addAction(detect_slopes_action)
-        
-        # Show Angles action
-        show_angles_action = QAction("Afficher tous les angles", self)
-        show_angles_action.triggered.connect(self.show_angles)
-        self.advanced_menu.addAction(show_angles_action)
-        
-        # Plot Curves action
-        plot_curves_action = QAction("Tracer des courbes de mesure", self)
-        plot_curves_action.triggered.connect(self.plot_measurements)
-        self.advanced_menu.addAction(plot_curves_action)
-        
-        # Advanced Analysis dropdown button
-        self.advanced_button = QToolButton()
-        self.advanced_button.setText("Analyse avancée")
-        self.advanced_button.setPopupMode(QToolButton.InstantPopup)
-        self.advanced_button.setMenu(self.advanced_menu)
-        self.advanced_button.setFixedHeight(30)
-        dropdown_layout.addWidget(self.advanced_button)
-
-        # === 3D ANALYSIS DROPDOWN ===
         self.threed_menu = QMenu()
-        
-        # Detect Peaks action
-        detect_peaks_action = QAction("Détecter les pics 3D", self)
-        detect_peaks_action.triggered.connect(self.detect_3d_peaks)
-        self.threed_menu.addAction(detect_peaks_action)
-        
-        # Detect Cavities action
-        detect_cavities_action = QAction("Détecter les cavités", self)
-        detect_cavities_action.triggered.connect(self.detect_cavities)
-        self.threed_menu.addAction(detect_cavities_action)
-        
-        # Show 3D Analysis action
+
         show_3d_action = QAction("Afficher l'analyse 3D", self)
         show_3d_action.triggered.connect(self.show_3d_analysis)
         self.threed_menu.addAction(show_3d_action)
-        
-        # 3D Analysis dropdown button
+
         self.threed_button = QToolButton()
         self.threed_button.setText("Analyse 3D")
         self.threed_button.setPopupMode(QToolButton.InstantPopup)
@@ -507,203 +562,203 @@ class UnifiedInterface(QMainWindow):
 
         main_layout.addLayout(dropdown_layout)
 
-        # Add status bar
         self.setStatusBar(QStatusBar())
         self.statusBar().showMessage("Prêt")
 
-    def extract_height_grid(self, mesh_data, grid_size=300):
-        """Convert mesh to high-resolution height grid - EXACT from your code"""
-        # Extract vertices
-        if isinstance(mesh_data, trimesh.Trimesh):
-            vertices = np.array(mesh_data.vertices)
-        else:
-            # Assume numpy-stl mesh
-            vertices = mesh_data.vectors.reshape(-1, 3)
-        x, y, z = vertices[:, 0], vertices[:, 1], vertices[:, 2]
-        # Create grid for height analysis
-        x_grid = np.linspace(x.min(), x.max(), grid_size)
-        y_grid = np.linspace(y.min(), y.max(), grid_size)
-        z_grid = np.zeros((grid_size, grid_size)) - 1  # Initialize with -1
-        # Fill grid with maximum height values
-        for i in range(len(x)):
-            x_idx = np.clip(np.searchsorted(x_grid, x[i]) - 1, 0, grid_size - 1)
-            y_idx = np.clip(np.searchsorted(y_grid, y[i]) - 1, 0, grid_size - 1)
-            z_grid[y_idx, x_idx] = max(z_grid[y_idx, x_idx], z[i])
-        # Replace unfilled areas with minimum height
-        mask = z_grid < 0
-        if np.any(~mask):  # If there are filled cells
-            min_height = np.min(z_grid[~mask])
-            z_grid[mask] = min_height
-        # Apply very light smoothing
-        z_grid_smooth = gaussian_filter(z_grid, sigma=0.3)
-        return z_grid_smooth
-
-    def detect_grid_for_tilt(self, height_grid):
-        """Detect grid lines and analyze their orientation for tilt detection - EXACT from your code"""
-        # Apply edge detection
-        dx = ndimage.sobel(height_grid, axis=1)
-        dy = ndimage.sobel(height_grid, axis=0)
-        gradient_magnitude = np.sqrt(dx**2 + dy**2)
-        # Get grid lines using adaptive threshold
-        threshold = np.percentile(gradient_magnitude, 75)
-        grid_lines = gradient_magnitude > threshold
-        # Separate horizontal and vertical grid lines
-        horizontal_kernel = np.ones((1, 5))
-        vertical_kernel = np.ones((5, 1))
-        # Apply morphological operations to separate h/v lines
-        horizontal_lines = ndimage.binary_closing(grid_lines, structure=horizontal_kernel)
-        vertical_lines = ndimage.binary_closing(grid_lines, structure=vertical_kernel)
-        # Remove overlap
-        horizontal_lines = horizontal_lines & ~vertical_lines
-        return horizontal_lines, vertical_lines
-
     def import_stl(self):
-        """Import STL file with progress feedback on the top progress bar"""
         file_name, _ = QFileDialog.getOpenFileName(
             self, "Importer un fichier STL", "", "Fichiers STL (*.stl)"
         )
         if file_name:
             try:
-                # Update the progress bar
-                self.progress_bar.setValue(10)
-                self.statusBar().showMessage(f"Chargement de {file_name}...")
-                QApplication.processEvents()  # Force UI update
+                self._update_progress(0)
+                self.statusBar().showMessage(f"Chargement de {file_name}")
+                QApplication.processEvents()
 
-                # Load the STL mesh
+                self._update_progress(20)
+                QApplication.processEvents()
+                
                 self.stl_mesh = mesh.Mesh.from_file(file_name)
-                self.progress_bar.setValue(40)
-                QApplication.processEvents()
 
-                # Show 2D projection
+                self._update_progress(40)
+                QApplication.processEvents()
+                
                 self.show_projection()
-                self.progress_bar.setValue(70)
-                QApplication.processEvents()
 
-                # Show 3D view
+                self._update_progress(60)
+                QApplication.processEvents()
+                
                 self.plotter.clear()
                 mesh_pv = pv.read(file_name)
+
+                self._update_progress(80)
+                QApplication.processEvents()
+
                 self.plotter.add_mesh(
                     mesh_pv,
                     color="lightgray",
-                    opacity=0.85,
+                    opacity=1.0,
                     show_edges=True,
                     edge_color="black",
-                    lighting=True,
+                    lighting=False,
+                    smooth_shading=False
                 )
+                
                 self.plotter.add_axes()
                 self.plotter.reset_camera()
-                self.progress_bar.setValue(100)
+                
+                self._update_progress(100)
                 QApplication.processEvents()
+                
+                self.statusBar().showMessage(f"Fichier {file_name} chargé avec succès")
 
-                # Done
-                self.statusBar().showMessage(f"Chargé {file_name}")
-
-                # Reset progress bar after a short delay
-                QTimer.singleShot(1000, lambda: self.progress_bar.setValue(0))
-
+                QTimer.singleShot(2000, lambda: self._update_progress(0))
+                
             except Exception as e:
-                QMessageBox.critical(self, "Erreur lors du chargement de STL", f"Erreur: {str(e)}")
+                self._update_progress(0)
+                self.progress_bar.setFormat("Erreur de chargement")
+                QMessageBox.critical(self, "Erreur de chargement STL", f"Erreur: {str(e)}")
                 self.statusBar().showMessage("Échec du chargement du fichier STL")
-                self.progress_bar.setValue(0)
+
+    def reset_to_2d_view(self):
+        try:
+            self.update_viz_label("Analyse 2D")
+
+            if hasattr(self, 'reconstruction_plotter'):
+                try:
+                    self.reconstruction_plotter.clear()
+                    self.reconstruction_plotter.remove_actor('all')
+                    self.reconstruction_plotter.close()
+                    del self.reconstruction_plotter
+                except Exception as e:
+                    if hasattr(self, 'reconstruction_plotter'):
+                        del self.reconstruction_plotter
+
+            if hasattr(self, 'canvas'):
+                self.canvas.show()
+                self.canvas.setVisible(True)
+
+                layout = self.canvas.parent().layout()
+                if layout:
+                    for i in reversed(range(layout.count())):
+                        item = layout.itemAt(i)
+                        if item and item.widget() and item.widget() != self.canvas and item.widget() != self.viz_label:
+                            widget = item.widget()
+                            layout.removeWidget(widget)
+                            widget.setParent(None)
+                            widget.deleteLater()
+
+                    if layout.indexOf(self.canvas) == -1:
+                        layout.addWidget(self.canvas, stretch=1)
+
+                self.figure.clear()
+                self.canvas.draw()
+
+            if hasattr(self, 'barycenters'):
+                self.barycenters = []
+            
+        except Exception as e:
+            print(f"Erreur : {e}")
+            import traceback
+            traceback.print_exc()
 
     def show_projection(self):
-        """Affiche une projection 2D avec détection automatique des pics et filtrage de la base"""
+        """Afficher une projection 2D avec détection automatique des pics et filtrage de la base"""
+        self.reset_viz_label_on_other_actions()
         if self.stl_mesh is None:
             return
-        # Store the original mesh for tilt correction
+        
         self.original_mesh_data = self.stl_mesh
-        # Extraction des points
-        points = self.stl_mesh.points.reshape(-1, 3)
-        x, y, z = points[:, 0] * 1000, points[:, 1] * 1000, points[:, 2] * 1000
+        
+        x, y, z = self._get_stl_points()
         self.points = np.column_stack((x, y, z))
-        # Générer une grille haute résolution pour une meilleure visualisation
-        grid_size = 400  # Résolution augmentée
-        x_grid = np.linspace(x.min(), x.max(), grid_size)
-        y_grid = np.linspace(y.min(), y.max(), grid_size)
-        z_grid = np.zeros((grid_size, grid_size))
+
+        x_grid, y_grid = self._create_standard_grid(x, y, 400)
         self.x_grid = x_grid
         self.y_grid = y_grid
-        # Remplir la grille avec les valeurs Z maximales
+        
+        z_grid = np.zeros((400, 400))
         for i in range(len(x)):
-            x_idx = np.clip(np.searchsorted(x_grid, x[i]) - 1, 0, grid_size - 1)
-            y_idx = np.clip(np.searchsorted(y_grid, y[i]) - 1, 0, grid_size - 1)
+            x_idx = np.clip(np.searchsorted(x_grid, x[i]) - 1, 0, 399)
+            y_idx = np.clip(np.searchsorted(y_grid, y[i]) - 1, 0, 399)
             z_grid[x_idx, y_idx] = max(z_grid[x_idx, y_idx], z[i])
+
         # Appliquer un léger filtre gaussien pour réduire le bruit
         z_grid_smoothed = gaussian_filter(z_grid, sigma=0.8)
+        
         # Détection automatique de la base
-        # Analyse de l'histogramme pour trouver la valeur dominante (la base)
         z_values = z_grid_smoothed.flatten()
         hist, bin_edges = np.histogram(z_values, bins=50)
         base_index = np.argmax(hist)
         base_height = (bin_edges[base_index] + bin_edges[base_index + 1]) / 2
-        
-        # Déterminer le seuil pour isoler les pics (au-dessus de la base)
-        # Utiliser un percentile élevé pour capturer uniquement les pics
-        height_threshold = np.percentile(z_values, 70)  # Ajuster ce percentile selon besoin
-        
-        # Créer un masque pour les valeurs au-dessus du seuil
+
+        height_threshold = np.percentile(z_values, 70)
+
         peaks_mask = z_grid_smoothed > height_threshold
-        
-        # Créer une nouvelle grille avec uniquement les pics
+
         z_grid_peaks = np.copy(z_grid_smoothed)
-        z_grid_peaks[~peaks_mask] = height_threshold  # Mettre la base à une valeur constante
-        
-        # Normaliser la grille des pics pour la visualisation
-        # Pour augmenter le contraste sur les pics uniquement
+        z_grid_peaks[~peaks_mask] = height_threshold
+
         z_min_peaks = height_threshold
         z_max_peaks = np.max(z_grid_peaks)
         z_grid_normalized = (z_grid_peaks - z_min_peaks) / (z_max_peaks - z_min_peaks)
-        # Création de la figure avec la projection
         self.figure.clear()
+
+        self.figure.patch.set_facecolor('white')
+        self.figure.patch.set_linewidth(0)
+        self.figure.patch.set_edgecolor('none')
+        
         ax = self.figure.add_subplot(111)
-        # Utiliser la colormap "viridis" qui va du violet au jaune
+
+        ax.set_facecolor('white')
+        for spine in ax.spines.values():
+            spine.set_visible(False)
+
         img = ax.imshow(
             z_grid_normalized.T,
-            cmap="viridis",  # Utiliser "viridis" pour violet-jaune ou "plasma" pour une autre option
+            cmap="viridis",
             origin="lower",
             extent=[x.min(), x.max(), y.min(), y.max()],
             aspect="auto",
         )
-        # Ajout d'une barre de couleur avec style amélioré
+
         colorbar = self.figure.colorbar(img, ax=ax)
-        colorbar.set_label("Hauteur (normalisée)", fontsize=12)
+        colorbar.set_label("Hauteur (μm)", fontsize=12)
         colorbar.ax.tick_params(labelsize=10)
-        # Titre et étiquettes améliorés (en français)
+
+        n_ticks = 6
+        tick_positions = np.linspace(0, 1, n_ticks)
+        tick_values = np.linspace(z_min_peaks, z_max_peaks, n_ticks)
+        colorbar.set_ticks(tick_positions)
+        colorbar.set_ticklabels([f'{val:.1f}' for val in tick_values])
+
         ax.set_title("Projection cartographique de hauteur 2D", fontsize=14, fontweight="bold")
         ax.set_xlabel("X (μm)", fontsize=12)
         ax.set_ylabel("Y (μm)", fontsize=12)
-        ax.grid(visible=False)  # Pas de grille visible
-        # Définir les limites des axes
+        ax.grid(visible=False)
         ax.set_xlim(0, x.max())
         ax.set_ylim(0, y.max())
-        self.figure.tight_layout()
+
+        self.figure.tight_layout(pad=0.1)
         self.canvas.draw()
 
     def show_heatmap_without_peaks(self):
-        """Generate and display a detailed 2D heatmap with unique colors for each cavity to show depth variance"""
+        """Afficher la projection 2D sans pics"""
+        self.reset_viz_label_on_other_actions()
         if self.stl_mesh is None:
-            self.statusBar().showMessage("Please load an STL file first")
+            self.statusBar().showMessage("Veuillez d'abord charger un fichier STL")
             return
             
         try:
-            # Create progress indicator
-            self.progress_bar.setValue(0)
-            self.progress_bar.setFormat("%p%")
-            QApplication.processEvents()
+            self._update_progress(0)
+
+            x, y, z = self._get_stl_points()
             
-            # Extract vertices from the STL mesh
-            vertices = self.stl_mesh.points.reshape(-1, 3)
-            x, y, z = vertices[:, 0] * 1000, vertices[:, 1] * 1000, vertices[:, 2] * 1000
-            
-            self.progress_bar.setValue(10)
-            
-            # Create a high-resolution grid for detailed visualization
-            grid_size = 600
-            x_grid = np.linspace(x.min(), x.max(), grid_size)
-            y_grid = np.linspace(y.min(), y.max(), grid_size)
+            self._update_progress(10)
+
+            x_grid, y_grid = self._create_standard_grid(x, y, 600)
             xx, yy = np.meshgrid(x_grid, y_grid)
-            
-            # Interpolate the height data onto the grid with linear interpolation
+
             from scipy.interpolate import griddata
             z_grid = griddata(
                 (x, y), z, 
@@ -711,8 +766,7 @@ class UnifiedInterface(QMainWindow):
                 method='linear',
                 fill_value=np.nan
             )
-            
-            # Fill any NaN values with nearest valid points
+
             mask = np.isnan(z_grid)
             if np.any(mask):
                 z_grid_filled = griddata(
@@ -723,213 +777,155 @@ class UnifiedInterface(QMainWindow):
                 )
                 z_grid[mask] = z_grid_filled
             
-            self.progress_bar.setValue(30)
-            
-            # Apply smoothing to reduce noise while preserving structure
+            self._update_progress(30)
+
             z_grid_smooth = gaussian_filter(z_grid, sigma=0.6)
-            
-            # Calculate detailed height percentiles
+
             height_percentiles = np.percentile(z_grid_smooth, 
-                                              [1, 5, 10, 25, 50, 75, 80, 85, 90, 95])
-            
-            # Use 80th percentile as the cutoff for peaks
-            peak_threshold = height_percentiles[7]  # 80th percentile
-            
-            # Calculate the base range - focus on the green areas
-            # The green areas are typically between 25th and 75th percentiles
-            base_min = height_percentiles[3]  # 25th percentile
-            base_max = height_percentiles[5]  # 75th percentile
-            
-            # Identify base areas (the green regions in original)
+                                            [1, 5, 10, 25, 50, 75, 80, 85, 90, 95])
+
+            peak_threshold = height_percentiles[7] 
+
+            base_min = height_percentiles[3]
+            base_max = height_percentiles[5]
+
             base_mask = (z_grid_smooth >= base_min) & (z_grid_smooth <= base_max)
-            
-            # Dilate the base mask slightly to ensure coverage
+
             from scipy.ndimage import binary_dilation
             base_mask = binary_dilation(base_mask, iterations=1)
-            
-            # Create a depth map focusing only on the base regions
+
             base_depth_map = np.copy(z_grid_smooth)
             
-            # Invert the values for the base height map to show deeper areas as darker
-            # Higher values (peaks) correspond to lower depths
             max_z = np.max(z_grid_smooth)
             min_z = np.min(z_grid_smooth)
             base_depth_map = max_z - base_depth_map
-            
-            # Create a consistent mask - we want to show only the base cells
-            # Instead of using NaN, we'll set non-base areas to a specific value
+
             non_base_mask = ~base_mask
             base_depth_map[non_base_mask] = np.min(base_depth_map)
-            
-            # Normalize the base depth map to enhance subtle variations
+
             depth_min = np.min(base_depth_map[base_mask])
             depth_max = np.max(base_depth_map[base_mask])
-            
-            # Normalize to [0, 1] range for consistent colormapping
+
             depth_map_norm = np.copy(base_depth_map)
             if depth_max > depth_min:
                 depth_map_norm[base_mask] = (base_depth_map[base_mask] - depth_min) / (depth_max - depth_min)
-            
-            # Set non-base areas to white (1.0) for clean visualization
+
             depth_map_norm[non_base_mask] = 1.0
             
-            self.progress_bar.setValue(50)
-            
-            # NEW PART: Segment the cavities to assign unique colors
+            self._update_progress(50)
+
             from scipy.ndimage import label, find_objects
-            
-            # Threshold to identify cavity regions
-            cavity_threshold = 0.5  # Adjust as needed
+
+            cavity_threshold = 0.5 
             cavity_mask = depth_map_norm < cavity_threshold
-            
-            # Remove small noise
+
             from scipy.ndimage import binary_opening
             cavity_mask = binary_opening(cavity_mask, iterations=1)
-            
-            # Label connected components (cavities)
+
             labeled_cavities, num_cavities = label(cavity_mask)
             
-            self.progress_bar.setValue(70)
-            
-            # Create visualization
+            self._update_progress(70)
+
             self.figure.clear()
             ax = self.figure.add_subplot(111)
-            
-            # Create a custom colormap for distinct cavity visualization
+
             from matplotlib.colors import ListedColormap, BoundaryNorm
-            import matplotlib.pyplot as plt
-            
-            # Create a colormap with distinct colors for each cavity + background
-            # Use a perceptually uniform colormap with distinct hues
+
             base_cmap = plt.cm.tab20(np.linspace(0, 1, num_cavities))
-            
-            # Add white for the background (non-cavity areas)
+
             colors = np.vstack(([1, 1, 1, 1], base_cmap))
-            
-            # Create custom colormap
+
             cavity_cmap = ListedColormap(colors)
-            
-            # Create boundaries for the norm - one for each cavity plus background
+
             bounds = np.arange(num_cavities + 2) - 0.5
             norm = BoundaryNorm(bounds, cavity_cmap.N)
-            
-            # Create visualization map where each cavity has a unique color
-            # Start with all white (value = num_cavities+1 for background)
+
             cavity_viz = np.ones_like(labeled_cavities) * (num_cavities + 1)
-            
-            # For each cavity, map its depth to color intensity within its assigned color
+
             for cavity_id in range(1, num_cavities + 1):
-                # Find cavity bounds
                 cavity_region = labeled_cavities == cavity_id
                 
                 if np.any(cavity_region):
-                    # Use original depth information to show variance within each cavity
                     cavity_depths = depth_map_norm.copy()
-                    
-                    # Only keep this cavity's depth information
+
                     cavity_depths[~cavity_region] = 1.0
-                    
-                    # Normalize depth within this cavity to [0,1] range
+
                     cavity_min = np.min(cavity_depths[cavity_region])
                     cavity_max = np.max(cavity_depths[cavity_region])
                     
                     if cavity_max > cavity_min:
-                        # Scale to [0.3, 1.0] range to ensure visibility
                         cavity_depths[cavity_region] = 0.3 + 0.7 * (cavity_depths[cavity_region] - cavity_min) / (cavity_max - cavity_min)
-                    
-                    # Assign this cavity ID to the visualization
+
                     cavity_viz[cavity_region] = cavity_id
-            
-            # Display the visualization
+
             im = ax.imshow(
-                cavity_viz.T,  # Transpose for correct orientation
+                cavity_viz.T,
                 cmap=cavity_cmap,
                 norm=norm,
                 origin='lower',
                 extent=[x.min(), x.max(), y.min(), y.max()],
                 aspect='auto',
-                interpolation='nearest'  # Use nearest for discrete colors
+                interpolation='nearest' 
             )
-            
-            # Add depth visualization - use a separate colorbar
-            # Create a secondary visualization for depth information
-            alpha_mask = (labeled_cavities > 0).T  # Transparency mask
+
+            alpha_mask = (labeled_cavities > 0).T 
             depth_img = ax.imshow(
-                depth_map_norm.T,  # Transpose for correct orientation
-                cmap='viridis',    # Use a different colormap for depth
-                alpha=0.7 * alpha_mask,  # Apply transparency to non-cavity areas
+                depth_map_norm.T,  
+                cmap='viridis',
+                alpha=0.7 * alpha_mask,
                 origin='lower',
                 extent=[x.min(), x.max(), y.min(), y.max()],
                 aspect='auto',
-                interpolation='bicubic'  # Smoother interpolation for depths
+                interpolation='bicubic'
             )
-            
-            # Add colorbar for depth
+
             colorbar = self.figure.colorbar(depth_img, ax=ax)
             colorbar.set_label('Profondeur relative de la base', fontsize=12)
-            
-            # Configure plot
+
             ax.set_title("Carte de profondeur de la base", fontsize=16, fontweight="bold")
             ax.set_xlabel("X (μm)", fontsize=12)
             ax.set_ylabel("Y (μm)", fontsize=12)
-            
-            # Clean up the plot - no grid lines for a cleaner look
+
             ax.grid(False)
-        
-            
-            # Adjust layout for maximum plot area
+
             self.figure.tight_layout()
-            
-            # Draw the canvas
+
             self.canvas.draw()
-            
-            # Store the processed data for potential future use
+
             self.base_depth_map = depth_map_norm
             self.cavity_map = labeled_cavities
             self.base_mask = base_mask
             
-            self.progress_bar.setValue(100)
+            self._update_progress(100)
             QApplication.processEvents()
-            
-            # Reset progress bar
-            QTimer.singleShot(1000, lambda: self.progress_bar.setFormat("%p%"))
-            QTimer.singleShot(1500, lambda: self.progress_bar.setValue(0))
-            
-            # Update status
-            depth_range_um = (depth_max - depth_min) * 1000  # Convert to micrometers
+
+            QTimer.singleShot(1000, lambda: self._update_progress(0))
+
+            depth_range_um = (depth_max - depth_min) * 1000 
             self.statusBar().showMessage(f"Carte des profondeurs générée avec {num_cavities} cavités distinctes (variation: {depth_range_um:.2f} µm)")
             
         except Exception as e:
-            self.statusBar().showMessage(f"Error generating depth map: {str(e)}")
+            self.statusBar().showMessage(f"Erreur : {str(e)}")
             import traceback
             traceback.print_exc()
-            self.progress_bar.setValue(0)
+            self._update_progress(0)
 
     def display_base_surface(self):
-        """Display the STL with peaks removed but wall structures preserved"""
+        """Afficher l'image avec les pics supprimés"""
         if self.stl_mesh is None:
-            self.statusBar().showMessage("Please load an STL file first")
+            self.statusBar().showMessage("Veuillez d'abord charger un fichier STL")
             return
             
         try:
-            # Create progress indicator
-            self.progress_bar.setValue(0)
-            self.progress_bar.setFormat("%p%")
-            QApplication.processEvents()
+            self._update_progress(0)
+
+            x, y, z = self._get_stl_points()
             
-            # Extract vertices from the STL mesh
-            vertices = self.stl_mesh.points.reshape(-1, 3)
-            x, y, z = vertices[:, 0] * 1000, vertices[:, 1] * 1000, vertices[:, 2] * 1000
-            
-            self.progress_bar.setValue(10)
-            
-            # Create a high-resolution grid for better wall preservation
-            grid_size = 400
-            x_grid = np.linspace(x.min(), x.max(), grid_size)
-            y_grid = np.linspace(y.min(), y.max(), grid_size)
+            self._update_progress(10)
+
+            x_grid, y_grid = self._create_standard_grid(x, y, 400)
             xx, yy = np.meshgrid(x_grid, y_grid)
-            
-            # Interpolate the height data onto the grid
+
             from scipy.interpolate import griddata
             z_grid = griddata(
                 (x, y), z, 
@@ -937,8 +933,7 @@ class UnifiedInterface(QMainWindow):
                 method='linear',
                 fill_value=np.nan
             )
-            
-            # Fill any NaN values with nearest valid points
+
             mask = np.isnan(z_grid)
             if np.any(mask):
                 z_grid_filled = griddata(
@@ -949,72 +944,46 @@ class UnifiedInterface(QMainWindow):
                 )
                 z_grid[mask] = z_grid_filled
             
-            self.progress_bar.setValue(30)
-            
-            # ======= HEIGHT ANALYSIS FOR WALL/PEAK SEPARATION =======
-            # We need to differentiate between peaks and walls
-            
-            # Apply gentle smoothing to reduce noise
+            self._update_progress(30)
+
             z_grid_smooth = gaussian_filter(z_grid, sigma=0.5)
-            
-            # Calculate gradient magnitude to detect edges (walls)
+
             from scipy.ndimage import sobel
             dx = sobel(z_grid_smooth, axis=0)
             dy = sobel(z_grid_smooth, axis=1)
             gradient_magnitude = np.sqrt(dx**2 + dy**2)
-            
-            # Normalize gradient magnitude
+
             gradient_magnitude = gradient_magnitude / np.max(gradient_magnitude)
-            
-            # Identify potential wall locations (high gradient)
-            wall_threshold = np.percentile(gradient_magnitude, 80)  # Top 20% gradient values
+
+            wall_threshold = np.percentile(gradient_magnitude, 80)
             potential_walls = gradient_magnitude > wall_threshold
             
-            self.progress_bar.setValue(50)
-            
-            # ======= HEIGHT THRESHOLDING =======
-            # Analyze height distribution to separate base, walls, and peaks
-            
-            # Calculate height histogram for automatic thresholding
+            self._update_progress(50)
+
             hist, bin_edges = np.histogram(z_grid_smooth, bins=100)
-            
-            # Find dominant height modes
-            # First mode is likely the base height
-            base_indices = np.argsort(hist)[-3:]  # Top 3 most common heights
-            
-            # Get the lower percentiles for base height
+
+            base_indices = np.argsort(hist)[-3:]
+
             height_percentiles = np.percentile(z_grid_smooth, [5, 25, 50, 75, 95])
-            
-            # Set base height to the 25th percentile
-            base_height = height_percentiles[1]  # 25th percentile
-            
-            # Set wall top height to 75th percentile
-            wall_top_height = height_percentiles[3]  # 75th percentile
-            
-            # Everything above wall_top_height is considered a peak
+
+            base_height = height_percentiles[1] 
+
+            wall_top_height = height_percentiles[3] 
+
             peak_mask = z_grid_smooth > wall_top_height
-            
-            # Create a height-limited surface
+
             z_grid_limited = np.copy(z_grid_smooth)
-            
-            # For peak locations, adjust height to wall_top_height, preserving wall structure
+
             z_grid_limited[peak_mask] = wall_top_height
             
-            self.progress_bar.setValue(70)
-            
-            # ======= CREATE MODIFIED MESH =======
-            import pyvista as pv
-            
-            # Create a structured grid from the modified height field
+            self._update_progress(70)
+
             grid = pv.StructuredGrid(xx, yy, z_grid_limited)
-            
-            # Convert to a surface
+
             surface = grid.extract_surface()
-            
-            # Update 3D visualization
+
             self.plotter.clear()
-            
-            # Add modified surface with wireframe to highlight wall structure
+
             self.plotter.add_mesh(
                 surface,
                 color='gray',
@@ -1022,11 +991,10 @@ class UnifiedInterface(QMainWindow):
                 edge_color='black',
                 lighting=True,
                 opacity=1.0,
-                cmap='viridis',  # Color by height
+                cmap='viridis',
                 scalar_bar_args={'title': 'Hauteur (μm)'}
             )
-            
-            # Add axes for reference
+
             self.plotter.add_axes(
                 xlabel='X (μm)',
                 ylabel='Y (μm)',
@@ -1034,14 +1002,12 @@ class UnifiedInterface(QMainWindow):
                 line_width=2,
                 labels_off=False
             )
-            
-            # Reset camera to a good viewing angle
+
             self.plotter.camera_position = 'xz'
             self.plotter.reset_camera()
             
-            self.progress_bar.setValue(90)
-            
-            # Show statistics about the processing
+            self._update_progress(90)
+
             stats_text = f"Hauteur de la base : {base_height:.6f} μm\n"
             stats_text += f"Hauteur du haut du mur : {wall_top_height:.6f} μm\n"
             
@@ -1053,361 +1019,220 @@ class UnifiedInterface(QMainWindow):
                 shadow=True
             )
             
-            self.progress_bar.setValue(100)
+            self._update_progress(100)
             QApplication.processEvents()
-            
-            # Update status
-            self.statusBar().showMessage("Les pics ont été supprimés tout en préservant les structures des murs")
-            
-            # Reset progress bar
-            QTimer.singleShot(1000, lambda: self.progress_bar.setFormat("%p%"))
-            QTimer.singleShot(1500, lambda: self.progress_bar.setValue(0))
+
+            QTimer.singleShot(1000, lambda: self._update_progress(0))
             
         except Exception as e:
-            self.statusBar().showMessage(f"Error processing surface: {str(e)}")
+            self.statusBar().showMessage(f"Erreur : {str(e)}")
             import traceback
             traceback.print_exc()
-            self.progress_bar.setValue(0)
+            self._update_progress(0)
 
-    def apply_gradient_padding_correction(self, grid):
-        """
-        Apply proper gradient padding correction to remove tilt
-        """
-        rows, cols = grid.shape
-        
-        # Calculate row and column means to detect gradients
-        row_means = np.mean(grid, axis=1)  # Average of each row
-        col_means = np.mean(grid, axis=0)  # Average of each column
-        
-        print(f"Original row gradient range: {np.min(row_means):.6f} to {np.max(row_means):.6f}")
-        print(f"Original col gradient range: {np.min(col_means):.6f} to {np.max(col_means):.6f}")
-        
-        # Create coordinate arrays
-        row_coords = np.arange(rows)
-        col_coords = np.arange(cols)
-        
-        # Fit linear trends to detect tilt
-        row_slope = np.polyfit(row_coords, row_means, 1)[0]
-        col_slope = np.polyfit(col_coords, col_means, 1)[0]
-        
-        print(f"Detected row slope: {row_slope:.8f}")
-        print(f"Detected col slope: {col_slope:.8f}")
-        
-        # Create correction surface
-        correction_surface = np.zeros_like(grid)
-        
-        for i in range(rows):
-            for j in range(cols):
-                # Remove both row and column gradients
-                row_correction = -row_slope * (i - rows/2)
-                col_correction = -col_slope * (j - cols/2)
-                correction_surface[i, j] = row_correction + col_correction
-        
-        # Apply correction
-        corrected_grid = grid + correction_surface
-        
-        # Apply gradient padding at borders
-        padding_width = 20
-        
-        # Top and bottom borders
-        for i in range(min(padding_width, rows//4)):
-            # Top border - blend with interior values
-            blend_factor = i / padding_width
-            interior_value = np.mean(corrected_grid[padding_width:padding_width+5, :], axis=0)
-            corrected_grid[i, :] = corrected_grid[i, :] * blend_factor + interior_value * (1 - blend_factor)
+    def calculate_resolution(self):
+        try:
+            if not hasattr(self, 'x_grid') or not hasattr(self, 'y_grid') or \
+               self.x_grid is None or self.y_grid is None:
+                return "*10" 
             
-            # Bottom border
-            bottom_i = rows - 1 - i
-            interior_value = np.mean(corrected_grid[rows-padding_width-5:rows-padding_width, :], axis=0)
-            corrected_grid[bottom_i, :] = corrected_grid[bottom_i, :] * blend_factor + interior_value * (1 - blend_factor)
-        
-        # Left and right borders
-        for j in range(min(padding_width, cols//4)):
-            # Left border
-            blend_factor = j / padding_width
-            interior_value = np.mean(corrected_grid[:, padding_width:padding_width+5], axis=1)
-            corrected_grid[:, j] = corrected_grid[:, j] * blend_factor + interior_value * (1 - blend_factor)
+            physical_extent = [
+                self.x_grid.min(),
+                self.x_grid.max(),
+                self.y_grid.min(),
+                self.y_grid.max()
+            ]
+
+            physical_width = physical_extent[1] - physical_extent[0]
+            physical_height = physical_extent[3] - physical_extent[2]
             
-            # Right border
-            right_j = cols - 1 - j
-            interior_value = np.mean(corrected_grid[:, cols-padding_width-5:cols-padding_width], axis=1)
-            corrected_grid[:, right_j] = corrected_grid[:, right_j] * blend_factor + interior_value * (1 - blend_factor)
-        
-        # Verify correction
-        corrected_row_means = np.mean(corrected_grid, axis=1)
-        corrected_col_means = np.mean(corrected_grid, axis=0)
-        
-        corrected_row_slope = np.polyfit(row_coords, corrected_row_means, 1)[0]
-        corrected_col_slope = np.polyfit(col_coords, corrected_col_means, 1)[0]
-        
-        print(f"After correction row slope: {corrected_row_slope:.8f}")
-        print(f"After correction col slope: {corrected_col_slope:.8f}")
-        
-        row_improvement = abs(corrected_row_slope) < abs(row_slope) * 0.1
-        col_improvement = abs(corrected_col_slope) < abs(col_slope) * 0.1
-        
-        print(f"Row tilt corrected: {row_improvement}")
-        print(f"Col tilt corrected: {col_improvement}")
-        
-        return corrected_grid
+            if physical_width <= 0 or physical_height <= 0:
+                return "*10"
+
+            total_area_um2 = physical_width * physical_height
+
+            total_area_mm2 = total_area_um2 / 1_000_000
+
+            if total_area_mm2 <= 0.05:        
+                category = "*25"               
+            elif total_area_mm2 <= 0.5:     
+                category = "*10"              
+            elif total_area_mm2 <= 4.0:      
+                category = "*5"               
+            else:                             
+                category = "*2.5"             
+            
+            self.category_x = category
+            return category
+            
+        except Exception as e:
+            return "*10" 
 
     def apply_tilt_correction(self):
-        """Apply GEOMETRIC tilt correction to make grid lines perfectly straight"""
         if self.stl_mesh is None:
-            self.statusBar().showMessage("Please load an STL file first")
+            self.statusBar().showMessage("Veuillez d'abord charger un fichier STL")
             return
         
         try:
-            self.progress_bar.setValue(0)
-            self.progress_bar.setFormat(" %p%")
-            QApplication.processEvents()
-            
-            # Extract vertices from the STL mesh
-            vertices = self.stl_mesh.points.reshape(-1, 3)
-            x, y, z = vertices[:, 0] * 1000, vertices[:, 1] * 1000, vertices[:, 2] * 1000 
+            self._update_progress(0, " %p%")
 
-            # Create high-resolution grid (coordinates in micrometers)
-            grid_size = 400
-            x_grid = np.linspace(x.min(), x.max(), grid_size)  # μm
-            y_grid = np.linspace(y.min(), y.max(), grid_size)  # μm
-            
-            self.progress_bar.setValue(20)
-            
-            # Create high-resolution grid
-            grid_size = 400
-            x_grid = np.linspace(x.min(), x.max(), grid_size)
-            y_grid = np.linspace(y.min(), y.max(), grid_size)
+            x, y, z = self._get_stl_points()
+
+            x_grid, y_grid = self._create_standard_grid(x, y, 400)
             self.x_grid = x_grid
             self.y_grid = y_grid
-            
-            # Create height grid using maximum values in each cell
-            z_grid = np.zeros((grid_size, grid_size))
+
+            z_grid = np.zeros((400, 400))
             for i in range(len(x)):
-                x_idx = np.clip(np.searchsorted(x_grid, x[i]) - 1, 0, grid_size - 1)
-                y_idx = np.clip(np.searchsorted(y_grid, y[i]) - 1, 0, grid_size - 1)
+                x_idx = np.clip(np.searchsorted(x_grid, x[i]) - 1, 0, 399)
+                y_idx = np.clip(np.searchsorted(y_grid, y[i]) - 1, 0, 399)
                 z_grid[y_idx, x_idx] = max(z_grid[y_idx, x_idx], z[i])
             
-            self.progress_bar.setValue(40)
-            
-            # Apply minimal smoothing
+            self._update_progress(20)
+
             z_grid_smooth = gaussian_filter(z_grid, sigma=0.2)
-            
-            # GRID-BASED GEOMETRIC CORRECTION
-            print("Starting grid-based geometric tilt correction...")
-            
-            # First detect the grid pattern to understand the distortion
-            # Create a rough binary to find grid structure
-            threshold = np.percentile(z_grid_smooth[z_grid_smooth > 0], 70)
-            rough_binary = z_grid_smooth > threshold
-            
-            # Find projections to detect grid lines
-            x_projection = np.sum(rough_binary, axis=0)
-            y_projection = np.sum(rough_binary, axis=1)
-            
-            # Find peaks in projections (grid lines)
-            from scipy.signal import find_peaks
-            
-            x_peaks, _ = find_peaks(x_projection, height=np.max(x_projection) * 0.3, distance=15)
-            y_peaks, _ = find_peaks(y_projection, height=np.max(y_projection) * 0.3, distance=15)
-            
-            print(f"Detected {len(x_peaks)} vertical lines, {len(y_peaks)} horizontal lines")
-            
-            self.progress_bar.setValue(60)
-            
-            # POLYNOMIAL DETRENDING for each row and column
+
             rows, cols = z_grid_smooth.shape
+
+            y_coords, x_coords = np.mgrid[0:rows, 0:cols]
+            y_coords = y_coords.astype(float) / (rows - 1) * (y_grid.max() - y_grid.min()) + y_grid.min()
+            x_coords = x_coords.astype(float) / (cols - 1) * (x_grid.max() - x_grid.min()) + x_grid.min()
+
+            valid_mask = z_grid_smooth > 0
+            
+            if np.sum(valid_mask) < 100:
+                self.statusBar().showMessage("Points de données valides insuffisants pour la correction de l'inclinaison")
+                return
+            
+            self._update_progress(40)
+
+            x_valid = x_coords[valid_mask]
+            y_valid = y_coords[valid_mask]
+            z_valid = z_grid_smooth[valid_mask]
+
+            from sklearn.preprocessing import PolynomialFeatures
+            from sklearn.linear_model import LinearRegression
+
+            poly_features = PolynomialFeatures(degree=2)
+            X_poly = poly_features.fit_transform(np.column_stack([x_valid, y_valid]))
+
+            poly_reg = LinearRegression()
+            poly_reg.fit(X_poly, z_valid)
+            
+            self._update_progress(60)
+
+            X_grid = np.column_stack([x_coords.ravel(), y_coords.ravel()])
+            X_grid_poly = poly_features.transform(X_grid)
+            z_surface = poly_reg.predict(X_grid_poly).reshape(rows, cols)
+
             z_corrected = z_grid_smooth.copy()
+
+            mean_level = np.mean(z_valid)
+            z_corrected[valid_mask] = z_grid_smooth[valid_mask] - z_surface[valid_mask] + mean_level
             
-            # Correct each row (horizontal detrending)
-            for i in range(rows):
-                row_data = z_grid_smooth[i, :]
-                valid_mask = row_data > 0
-                
-                if np.sum(valid_mask) > 10:  # Need enough points
-                    valid_cols = np.where(valid_mask)[0]
-                    valid_values = row_data[valid_mask]
+            self._update_progress(80)
+
+            for iteration in range(2):
+
+                for i in range(rows):
+                    row_data = z_corrected[i, :]
+                    valid_row = row_data > 0
                     
-                    # Fit quadratic polynomial to remove curvature
-                    if len(valid_values) > 3:
-                        coeffs = np.polyfit(valid_cols, valid_values, 2)
-                        poly_curve = np.polyval(coeffs, valid_cols)
-                        
-                        # Remove the curve, keep only the mean level
-                        mean_level = np.mean(valid_values)
-                        z_corrected[i, valid_mask] = valid_values - poly_curve + mean_level
-            
-            # Correct each column (vertical detrending)
-            for j in range(cols):
-                col_data = z_corrected[:, j]
-                valid_mask = col_data > 0
-                
-                if np.sum(valid_mask) > 10:  # Need enough points
-                    valid_rows = np.where(valid_mask)[0]
-                    valid_values = col_data[valid_mask]
+                    if np.sum(valid_row) > 10:
+                        valid_cols = np.where(valid_row)[0]
+                        valid_x = x_grid[valid_cols]
+                        valid_values = row_data[valid_row]
+
+                        if len(valid_values) > 5:
+                            coeffs = np.polyfit(valid_x, valid_values, 2)
+                            poly_trend = np.polyval(coeffs, valid_x)
+
+                            mean_row = np.mean(valid_values)
+                            z_corrected[i, valid_row] = valid_values - poly_trend + mean_row
+
+                for j in range(cols):
+                    col_data = z_corrected[:, j]
+                    valid_col = col_data > 0
                     
-                    # Fit quadratic polynomial to remove curvature
-                    if len(valid_values) > 3:
-                        coeffs = np.polyfit(valid_rows, valid_values, 2)
-                        poly_curve = np.polyval(coeffs, valid_rows)
-                        
-                        # Remove the curve, keep only the mean level
-                        mean_level = np.mean(valid_values)
-                        z_corrected[valid_mask, j] = valid_values - poly_curve + mean_level
-            
-            self.progress_bar.setValue(80)
-            
-            # MODIFIED PADDING - Apply reduced padding that preserves edge plots
-            padding_width = 15  # Reduced from 30 to preserve edge plots
-            z_padded = z_corrected.copy()
-            
-            # Apply softer gradient padding only at extreme edges
-            edge_width = 5  # Only pad the very edges
-            
-            # Top and bottom edges - soft gradient
-            for i in range(edge_width):
-                # Top edge
-                blend_factor = i / edge_width
-                interior_value = np.mean(z_corrected[edge_width:edge_width+5, :], axis=0)
-                z_padded[i, :] = z_corrected[i, :] * blend_factor + interior_value * (1 - blend_factor)
-                
-                # Bottom edge
-                bottom_i = rows - 1 - i
-                interior_value = np.mean(z_corrected[rows-edge_width-5:rows-edge_width, :], axis=0)
-                z_padded[bottom_i, :] = z_corrected[bottom_i, :] * blend_factor + interior_value * (1 - blend_factor)
-            
-            # Left and right edges - soft gradient
-            for j in range(edge_width):
-                # Left edge
-                blend_factor = j / edge_width
-                interior_value = np.mean(z_corrected[:, edge_width:edge_width+5], axis=1)
-                z_padded[:, j] = z_corrected[:, j] * blend_factor + interior_value * (1 - blend_factor)
-                
-                # Right edge
-                right_j = cols - 1 - j
-                interior_value = np.mean(z_corrected[:, cols-edge_width-5:cols-edge_width], axis=1)
-                z_padded[:, right_j] = z_corrected[:, right_j] * blend_factor + interior_value * (1 - blend_factor)
-            
-            # Store the corrected grid
-            self.corrected_grid = z_padded
-            
-            # Create clean binary image with resolution-specific threshold handling
-            valid_data = z_padded[z_padded > 0]
+                    if np.sum(valid_col) > 10:
+                        valid_rows = np.where(valid_col)[0]
+                        valid_y = y_grid[valid_rows]
+                        valid_values = col_data[valid_col]
+
+                        if len(valid_values) > 5:
+                            coeffs = np.polyfit(valid_y, valid_values, 2)
+                            poly_trend = np.polyval(coeffs, valid_y)
+
+                            mean_col = np.mean(valid_values)
+                            z_corrected[valid_col, j] = valid_values - poly_trend + mean_col
+
+            self.corrected_grid = z_corrected
+
+            valid_data = z_corrected[z_corrected > 0]
             if len(valid_data) > 0:
-                # Use resolution-specific thresholds
                 resolution_category = self.calculate_resolution()
-    
+
+                # Seuils spécifiques à la résolution
                 resolution_thresholds = {
-                    "*2.5": 95,
-                    "*5": 95,
-                    "*10": 97,
-                    "*25": 97
+                    "*2.5": 95,   
+                    "*5": 95,    
+                    "*10": 97.5,    
+                    "*25": 97     
                 }
-    
-                threshold_percentile = resolution_thresholds.get(resolution_category, 95)  # Default fallback
+
+                threshold_percentile = resolution_thresholds.get(resolution_category, 95)
+
                 high_threshold = np.percentile(valid_data, threshold_percentile)
-                binary_image = z_padded > high_threshold
-    
-                print(f"Using {threshold_percentile}th percentile threshold for resolution {resolution_category}")
                 
-                from scipy.ndimage import binary_opening, binary_closing, binary_erosion, label
-                
-                # Special noise filtering for *25 resolution
+                binary_image = z_corrected > high_threshold
+
+                from scipy.ndimage import binary_opening, binary_closing, label
+
+                binary_image_cleaned = binary_opening(binary_image, iterations=1)
+                binary_image_cleaned = binary_closing(binary_image_cleaned, iterations=1)
+
                 if resolution_category == "*25":
-                    # Light morphological opening to remove small noise
-                    binary_image = binary_opening(binary_image, iterations=1)
-        
-                    # Keep only the largest connected component
-                    labeled_components, num_components = label(binary_image)
+                    labeled_components, num_components = label(binary_image_cleaned)
         
                     if num_components > 0:
-                        # Find the largest component
                         component_sizes = []
                         for i in range(1, num_components + 1):
                             size = np.sum(labeled_components == i)
                             component_sizes.append((i, size))
-            
-                        # Keep only the largest component
+
                         largest_component = max(component_sizes, key=lambda x: x[1])
                         largest_id = largest_component[0]
+
+                        binary_image_final = (labeled_components == largest_id)
             
-                        # Create new binary image with only the largest component
-                        binary_image = (labeled_components == largest_id)
-            
-                        print(f"*25 resolution: Filtered to largest component (size: {largest_component[1]} pixels)")
-                # More conservative morphological cleaning for other resolutions
+                    else:
+                        binary_image_final = binary_image_cleaned
                 else:
-                    binary_image = binary_opening(binary_image, iterations=1)
-                    binary_image = binary_closing(binary_image, iterations=1)
+                    binary_image_final = binary_image_cleaned
+                    
             else:
-                binary_image = z_padded > 0
+                binary_image_final = z_corrected > 0
+
+            self.binary_grid = binary_image_final
+
+            self.show_geometric_corrected_projection(binary_image_final, z_corrected)
             
-            # Store the binary grid
-            self.binary_grid = binary_image
-            
-            # Display the corrected result
-            self.show_geometric_corrected_projection(binary_image, z_padded)
-            
-            self.progress_bar.setValue(100)
-            QTimer.singleShot(1000, lambda: self.progress_bar.setFormat("%p%"))
-            QTimer.singleShot(1500, lambda: self.progress_bar.setValue(0))
-            
-            self.statusBar().showMessage(
-                f"Geometric tilt correction applied! Grid lines should now be straight."
-            )
+            self._update_progress(100)
+            QTimer.singleShot(1000, lambda: self._update_progress(0))
             
         except Exception as e:
-            self.statusBar().showMessage(f"Error applying tilt correction: {str(e)}")
+            self.statusBar().showMessage(f"Erreur : {str(e)}")
             import traceback
             traceback.print_exc()
-            self.progress_bar.setValue(0)
-
-    def calculate_tilt_metrics(self, grid):
-        """Calculate tilt metrics for comparison"""
-        try:
-            rows, cols = grid.shape
-            corner_size = 20
-            
-            # Extract corner regions (avoiding zero padding areas)
-            margin = 25  # Avoid padded areas
-            
-            if rows > 2*margin and cols > 2*margin:
-                # Four corners avoiding padded edges
-                top_left = np.mean(grid[margin:margin+corner_size, margin:margin+corner_size])
-                top_right = np.mean(grid[margin:margin+corner_size, -margin-corner_size:-margin])
-                bottom_left = np.mean(grid[-margin-corner_size:-margin, margin:margin+corner_size])
-                bottom_right = np.mean(grid[-margin-corner_size:-margin, -margin-corner_size:-margin])
-                
-                # Calculate differences
-                horizontal_diff = abs(top_left - top_right) + abs(bottom_left - bottom_right)
-                vertical_diff = abs(top_left - bottom_left) + abs(top_right - bottom_right)
-                max_diff = max(horizontal_diff, vertical_diff)
-                
-                return {
-                    'top_left': top_left,
-                    'top_right': top_right,
-                    'bottom_left': bottom_left,
-                    'bottom_right': bottom_right,
-                    'horizontal_diff': horizontal_diff,
-                    'vertical_diff': vertical_diff,
-                    'max_diff': max_diff
-                }
-            else:
-                return {'max_diff': 0}
-                
-        except Exception as e:
-            print(f"Error calculating tilt metrics: {e}")
-            return {'max_diff': 0}
+            self._update_progress(0)
 
     def show_geometric_corrected_projection(self, binary_image, corrected_grid):
-        """Display geometrically corrected projection with clean appearance"""
         
         self.figure.clear()
         ax = self.figure.add_subplot(111)
-        
-        # Create clean visualization
+
         display_image = binary_image.astype(float)
-        
-        # Display the corrected image
+
         im = ax.imshow(
             display_image,
             cmap='gray',
@@ -1418,12 +1243,10 @@ class UnifiedInterface(QMainWindow):
             vmin=0,
             vmax=1
         )
-        
-        # Clean appearance
+
         ax.set_facecolor('black')
         self.figure.patch.set_facecolor('white')
-        
-        # Title and labels
+
         ax.set_title("Image corrigée", 
                     fontsize=14, fontweight="bold")
         ax.set_xlabel("X (mm)", fontsize=12)
@@ -1432,403 +1255,18 @@ class UnifiedInterface(QMainWindow):
         self.figure.tight_layout()
         self.canvas.draw()
 
-    def apply_advanced_gradient_correction(self, grid):
-        """Apply advanced gradient correction with zero padding"""
-        rows, cols = grid.shape
-        
-        # Create a mask for valid (non-zero) data
-        valid_mask = grid > 0
-        
-        if np.sum(valid_mask) < 100:
-            return grid
-        
-        # Calculate gradients only on valid data
-        valid_indices = np.where(valid_mask)
-        
-        # Fit 2D polynomial surface to remove systematic gradients
-        from sklearn.preprocessing import PolynomialFeatures
-        from sklearn.linear_model import LinearRegression
-        
-        # Create coordinate arrays for valid points
-        row_coords, col_coords = np.meshgrid(np.arange(rows), np.arange(cols), indexing='ij')
-        
-        X_valid = col_coords[valid_mask].reshape(-1, 1)
-        Y_valid = row_coords[valid_mask].reshape(-1, 1)
-        Z_valid = grid[valid_mask]
-        
-        # Create polynomial features (up to degree 2)
-        poly = PolynomialFeatures(degree=2)
-        XY_poly = poly.fit_transform(np.column_stack([X_valid.ravel(), Y_valid.ravel()]))
-        
-        # Fit polynomial surface
-        model = LinearRegression()
-        model.fit(XY_poly, Z_valid)
-        
-        # Create correction surface for all points
-        XY_all = np.column_stack([col_coords.ravel(), row_coords.ravel()])
-        XY_all_poly = poly.transform(XY_all)
-        correction_surface = model.predict(XY_all_poly).reshape(rows, cols)
-        
-        # Apply correction only to valid areas
-        corrected_grid = grid.copy()
-        corrected_grid[valid_mask] = grid[valid_mask] - correction_surface[valid_mask]
-        
-        # Restore mean level
-        mean_level = np.mean(grid[valid_mask])
-        corrected_grid[valid_mask] = corrected_grid[valid_mask] + mean_level
-        
-        return corrected_grid
-    
-    def check_corner_heights(self, grid):
-        """Check the heights at the four corners of the grid"""
-        rows, cols = grid.shape
-        corner_size = 20  # Average over 20x20 pixel regions at corners
-        
-        # Four corners
-        top_left = np.mean(grid[:corner_size, :corner_size])
-        top_right = np.mean(grid[:corner_size, -corner_size:])
-        bottom_left = np.mean(grid[-corner_size:, :corner_size])
-        bottom_right = np.mean(grid[-corner_size:, -corner_size:])
-        
-        return {
-            'top_left': top_left,
-            'top_right': top_right, 
-            'bottom_left': bottom_left,
-            'bottom_right': bottom_right
-        }
-    
-    def show_corrected_projection(self, binary_image, corrected_grid):
-        """Display the corrected projection showing the tilt correction results"""
-        
-        self.figure.clear()
-        ax = self.figure.add_subplot(111)
-        
-        # Display as pure black and white
-        im = ax.imshow(
-            binary_image.astype(float),
-            cmap='gray',
-            origin='lower',
-            extent=[self.x_grid.min(), self.x_grid.max(), self.y_grid.min(), self.y_grid.max()],
-            aspect='auto',
-            interpolation='nearest',
-            vmin=0,
-            vmax=1
-        )
-        
-        # Clean appearance - no grid
-        ax.grid(False)
-        
-        # Set title and labels
-        ax.set_title("Image corrigée", fontsize=14, fontweight="bold")
-        ax.set_xlabel("X (µm)", fontsize=12)
-        ax.set_ylabel("Y (µm)", fontsize=12)
-        
-        # Check if tilt was actually corrected
-        corners = self.check_corner_heights(corrected_grid)
-        
-        # Calculate corner differences to show tilt correction
-        horizontal_diff = abs(corners['top_left'] - corners['top_right']) + abs(corners['bottom_left'] - corners['bottom_right'])
-        vertical_diff = abs(corners['top_left'] - corners['bottom_left']) + abs(corners['top_right'] - corners['bottom_right'])
-        
-        peak_pixels = np.sum(binary_image)
-        
-        stats_text = f"Correction d'inclinaison:\n"
-        stats_text += f"Différence horizontale: {horizontal_diff:.6f}\n"
-        stats_text += f"Différence verticale: {vertical_diff:.6f}\n"
-        stats_text += f"Pics détectés: {peak_pixels:.0f} pixels"
-        
-        ax.text(
-            0.02, 0.98, stats_text,
-            transform=ax.transAxes,
-            fontsize=10,
-            verticalalignment='top',
-            bbox=dict(facecolor='white', alpha=0.9, boxstyle="round,pad=0.5", edgecolor='black')
-        )
-        
-        # Set clean white background
-        self.figure.patch.set_facecolor('white')
-        ax.set_facecolor('white')
-        
-        self.figure.tight_layout()
-        self.canvas.draw()
-
-    def analyze_tilt_strong(self, height_grid, resolution_category):
-        """
-        STRONG tilt analysis that actually corrects the tilt properly
-        """
-        grid_size = height_grid.shape[0]
-        
-        # Apply minimal smoothing to preserve structure
-        height_grid_smooth = gaussian_filter(height_grid, sigma=0.2)
-        
-        # Calculate tilt using edge analysis (more robust)
-        # Get the four corner regions
-        corner_size = grid_size // 8
-        
-        # Top-left corner
-        tl = np.mean(height_grid_smooth[:corner_size, :corner_size])
-        # Top-right corner  
-        tr = np.mean(height_grid_smooth[:corner_size, -corner_size:])
-        # Bottom-left corner
-        bl = np.mean(height_grid_smooth[-corner_size:, :corner_size])
-        # Bottom-right corner
-        br = np.mean(height_grid_smooth[-corner_size:, -corner_size:])
-        
-        # Calculate tilt angles using corner differences
-        # X-axis tilt (left-right difference)
-        left_avg = (tl + bl) / 2
-        right_avg = (tr + br) / 2
-        x_tilt_raw = np.arctan2(right_avg - left_avg, grid_size) * 180 / np.pi
-        
-        # Y-axis tilt (top-bottom difference) 
-        top_avg = (tl + tr) / 2
-        bottom_avg = (bl + br) / 2
-        y_tilt_raw = np.arctan2(bottom_avg - top_avg, grid_size) * 180 / np.pi
-        
-        # Apply strong scaling based on resolution
-        scaling_factors = {
-            "*2.5": 2.0,   # Very strong correction
-            "*5": 1.8,     # Strong correction
-            "*10": 1.5,    # Good correction
-            "*25": 1.2     # Moderate correction
-        }
-        
-        scale = scaling_factors.get(resolution_category, 1.5)
-        
-        angle_x = x_tilt_raw * scale
-        angle_y = y_tilt_raw * scale
-        angle_z = 0  # Keep simple
-        
-        print(f"Strong tilt analysis for {resolution_category}:")
-        print(f"  Raw X-tilt: {x_tilt_raw:.3f}° -> Scaled: {angle_x:.3f}° (scale={scale})")
-        print(f"  Raw Y-tilt: {y_tilt_raw:.3f}° -> Scaled: {angle_y:.3f}° (scale={scale})")
-        
-        return angle_x, angle_y, angle_z
-
-    def detect_grid_for_tilt_resolution_aware(self, height_grid, params):
-        """Detect grid lines with resolution-aware parameters"""
-        # Apply edge detection with resolution-appropriate parameters
-        dx = ndimage.sobel(height_grid, axis=1)
-        dy = ndimage.sobel(height_grid, axis=0)
-        gradient_magnitude = np.sqrt(dx**2 + dy**2)
-        
-        # Use resolution-aware threshold
-        threshold_percentile = params["grid_line_threshold"] * 100
-        threshold = np.percentile(gradient_magnitude, threshold_percentile)
-        grid_lines = gradient_magnitude > threshold
-        
-        # Morphological operations with resolution-aware kernels
-        if params["grid_line_threshold"] > 0.6:  # Higher resolution
-            horizontal_kernel = np.ones((1, 3))  # Smaller kernel
-            vertical_kernel = np.ones((3, 1))
-        else:  # Lower resolution  
-            horizontal_kernel = np.ones((1, 5))  # Larger kernel
-            vertical_kernel = np.ones((5, 1))
-        
-        horizontal_lines = ndimage.binary_closing(grid_lines, structure=horizontal_kernel)
-        vertical_lines = ndimage.binary_closing(grid_lines, structure=vertical_kernel)
-        
-        # Remove overlap
-        horizontal_lines = horizontal_lines & ~vertical_lines
-        
-        return horizontal_lines, vertical_lines
-
-    def apply_enhanced_tilt_correction_resolution_aware(self, input_mesh, angle_x, angle_y, angle_z, resolution_category):
-        """Apply enhanced tilt correction with resolution scaling"""
-        if not TRIMESH_AVAILABLE:
-            return input_mesh
-            
-        if isinstance(input_mesh, trimesh.Trimesh):
-            mesh_data = input_mesh.copy()
-        else:
-            vertices = input_mesh.vectors.reshape(-1, 3)
-            faces = np.arange(len(vertices) // 3).reshape(-1, 1) * 3
-            faces = np.hstack([faces, faces + 1, faces + 2])
-            mesh_data = trimesh.Trimesh(vertices=vertices, faces=faces)
-        
-        # Convert to radians
-        angle_x_rad = -np.radians(angle_x)
-        angle_y_rad = -np.radians(angle_y)  
-        angle_z_rad = -np.radians(angle_z)
-        
-        rotation_x = trimesh.transformations.rotation_matrix(angle_x_rad, [1, 0, 0])
-        rotation_y = trimesh.transformations.rotation_matrix(angle_y_rad, [0, 1, 0])
-        rotation_z = trimesh.transformations.rotation_matrix(angle_z_rad, [0, 0, 1])
-        
-        transform = trimesh.transformations.concatenate_matrices(rotation_z, rotation_y, rotation_x)
-        mesh_data.apply_transform(transform)
-        
-        return mesh_data
-
-    def apply_aggressive_gradient_correction_with_padding(self, grid, resolution_category):
-        """
-        Enhanced gradient correction with gradient border padding for better visualization
-        """
-        rows, cols = grid.shape
-        
-        # Save original average brightness
-        original_mean = np.mean(grid)
-        
-        print(f"Enhanced gradient correction with padding for {resolution_category}:")
-        print(f"  Original average brightness: {original_mean:.6f}")
-        
-        # Analyze brightness profile column by column AND row by row
-        column_means = np.mean(grid, axis=0)
-        row_means = np.mean(grid, axis=1)
-        
-        # Create very aggressive correction for columns (left-right gradient)
-        x_positions = np.arange(cols)
-        A = np.vstack([x_positions, np.ones(len(x_positions))]).T
-        col_slope, col_intercept = np.linalg.lstsq(A, column_means, rcond=None)[0]
-        
-        # Create very aggressive correction for rows (top-bottom gradient)  
-        y_positions = np.arange(rows)
-        A = np.vstack([y_positions, np.ones(len(y_positions))]).T
-        row_slope, row_intercept = np.linalg.lstsq(A, row_means, rcond=None)[0]
-        
-        print(f"  Column gradient slope: {col_slope:.8f}")
-        print(f"  Row gradient slope: {row_slope:.8f}")
-        
-        # Apply very strong correction (amplify by 3x-5x)
-        strength_factors = {
-            "*2.5": 5.0,   # Very strong
-            "*5": 4.0,     # Strong  
-            "*10": 3.5,    # Good
-            "*25": 3.0     # Moderate
-        }
-        
-        strength = strength_factors.get(resolution_category, 3.5)
-        
-        # Create correction grid with enhanced padding
-        correction_grid = np.zeros_like(grid)
-        for i in range(rows):
-            for j in range(cols):
-                # Correct both column and row gradients
-                col_correction = -col_slope * (j - cols//2) * strength
-                row_correction = -row_slope * (i - rows//2) * strength
-                correction_grid[i, j] = col_correction + row_correction
-        
-        # Apply very strong smoothing to the correction
-        correction_grid = gaussian_filter(correction_grid, sigma=25)
-        
-        # Apply correction
-        corrected = grid + correction_grid
-        
-        # Maintain original average brightness
-        corrected_mean = np.mean(corrected)
-        brightness_offset = original_mean - corrected_mean
-        corrected = corrected + brightness_offset
-        
-        # ENHANCED GRADIENT BORDER PADDING
-        # Create gradient padding at edges to smooth transitions
-        padding_width = min(20, rows//10, cols//10)  # Adaptive padding width
-        
-        # Top and bottom padding
-        for i in range(padding_width):
-            # Top edge - blend with edge values
-            blend_factor = i / padding_width
-            edge_value = corrected[padding_width, :]
-            corrected[i, :] = edge_value * blend_factor + corrected[i, :] * (1 - blend_factor)
-            
-            # Bottom edge
-            bottom_i = rows - 1 - i
-            edge_value = corrected[rows - 1 - padding_width, :]
-            corrected[bottom_i, :] = edge_value * blend_factor + corrected[bottom_i, :] * (1 - blend_factor)
-        
-        # Left and right padding
-        for j in range(padding_width):
-            # Left edge
-            blend_factor = j / padding_width
-            edge_value = corrected[:, padding_width]
-            corrected[:, j] = edge_value * blend_factor + corrected[:, j] * (1 - blend_factor)
-            
-            # Right edge
-            right_j = cols - 1 - j
-            edge_value = corrected[:, cols - 1 - padding_width]
-            corrected[:, right_j] = edge_value * blend_factor + corrected[:, right_j] * (1 - blend_factor)
-        
-        # Final verification
-        final_column_means = np.mean(corrected, axis=0)
-        final_row_means = np.mean(corrected, axis=1)
-        
-        left_avg = np.mean(final_column_means[:cols//4])
-        right_avg = np.mean(final_column_means[3*cols//4:])
-        top_avg = np.mean(final_row_means[:rows//4])
-        bottom_avg = np.mean(final_row_means[3*rows//4:])
-        
-        print(f"  After correction with padding (strength={strength}):")
-        print(f"    Left-Right difference: {left_avg - right_avg:.8f}")
-        print(f"    Top-Bottom difference: {top_avg - bottom_avg:.8f}")
-        
-        return corrected
-
-    def calculate_resolution(self):
-        """
-        CORRECTED resolution detection based on physical dimensions with better thresholds
-        """
-        try:
-            # Get physical dimensions from grid
-            if not hasattr(self, 'x_grid') or not hasattr(self, 'y_grid') or \
-               self.x_grid is None or self.y_grid is None:
-                return "*10"  # Default if no grid data
-            
-            physical_extent = [
-                self.x_grid.min(),
-                self.x_grid.max(),
-                self.y_grid.min(),
-                self.y_grid.max()
-            ]
-            
-            # Calculate physical dimensions
-            physical_width = physical_extent[1] - physical_extent[0]
-            physical_height = physical_extent[3] - physical_extent[2]
-            
-            if physical_width <= 0 or physical_height <= 0:
-                return "*10"  # Default if invalid dimensions
-            
-            # Calculate total physical area
-            total_area = physical_width * physical_height
-            
-            # Print debug info
-            print(f"Physical dimensions: W={physical_width:.4f}mm, H={physical_height:.4f}mm, Area={total_area:.6f}mm²")
-            
-            # CORRECTED resolution classification based on total area:
-            # Smaller area = higher magnification (more zoomed in)
-            if total_area < 0.05:      # Very small area < 0.05 mm²
-                category = "*25"       # Highest magnification  
-            elif total_area < 0.4:     # Small area < 0.4 mm²  
-                category = "*10"       # High magnification
-            elif total_area < 1.5:     # Medium area < 1.5 mm²
-                category = "*5"        # Medium magnification
-            else:                      # Large area >= 1.5 mm²
-                category = "*2.5"      # Lowest magnification
-            
-            print(f"Detected resolution category: {category}")
-            self.category_x = category
-            return category
-            
-        except Exception as e:
-            print(f"Error in resolution calculation: {str(e)}")
-            return "*10"  # Default fallback
-
     def detect_plots_from_heatmap(self):
-        """
-        Detect plots from heatmap - uses corrected data if available with improved edge detection
-        """
+        """Detecter les plots à partir de la carte de chaleur"""
+        self.reset_viz_label_on_other_actions()
         try:
-            # Check if we have tilt-corrected data first
             if hasattr(self, 'corrected_grid') and self.corrected_grid is not None:
-                self.statusBar().showMessage("Using tilt-corrected data for plot detection")
-                
-                # Use the corrected binary image if available
+
                 if hasattr(self, 'binary_grid') and self.binary_grid is not None:
                     binary_image = self.binary_grid
                 else:
-                    # Create binary from corrected grid with better edge preservation
                     high_threshold = np.percentile(self.corrected_grid[self.corrected_grid > 0], 70)
                     binary_image = self.corrected_grid > high_threshold
-                    
-                    # Minimal cleanup to preserve edge plots
+
                     from scipy.ndimage import binary_opening, binary_closing
                     binary_image = binary_opening(binary_image, iterations=1)
                     binary_image = binary_closing(binary_image, iterations=1)
@@ -1837,23 +1275,19 @@ class UnifiedInterface(QMainWindow):
                 y_min, y_max = self.y_grid.min(), self.y_grid.max()
                 
             else:
-                # Fall back to original STL processing
                 if self.points is None:
-                    self.statusBar().showMessage("Please load an STL file first")
+                    self.statusBar().showMessage("Veuillez d'abord charger un fichier STL")
                     return
                 
-                self.statusBar().showMessage("No tilt correction applied, using original STL data")
-                
-                # Create progress indicator
+                self.statusBar().showMessage("Aucune correction d'inclinaison appliquée, utilisant les données STL d'origine")
+
                 self.progress_bar.setValue(0)
                 self.progress_bar.setFormat("%p%")
                 QApplication.processEvents()
-                
-                # Extract data from the STL
+
                 points = self.points
                 x_points, y_points, z_points = points[:, 0], points[:, 1], points[:, 2]
-                
-                # Generate grid
+
                 grid_size = 400
                 x_grid = np.linspace(x_points.min(), x_points.max(), grid_size)
                 y_grid = np.linspace(y_points.min(), y_points.max(), grid_size)
@@ -1861,39 +1295,29 @@ class UnifiedInterface(QMainWindow):
                 
                 self.x_grid = x_grid
                 self.y_grid = y_grid
-                
-                # Fill grid
+
                 for i in range(len(x_points)):
                     x_idx = np.clip(np.searchsorted(x_grid, x_points[i]) - 1, 0, grid_size - 1)
                     y_idx = np.clip(np.searchsorted(y_grid, y_points[i]) - 1, 0, grid_size - 1)
                     z_grid[x_idx, y_idx] = max(z_grid[x_idx, y_idx], z_points[i])
-                
-                # Apply smoothing
+
                 z_grid_smooth = gaussian_filter(z_grid, sigma=0.5)
-                
-                # Create binary image
-                high_threshold = np.percentile(z_grid_smooth, 75)
+
+                high_threshold = np.percentile(z_grid_smooth, 95)
                 binary_image = z_grid_smooth > high_threshold
-                
-                # Clean up
+
                 from scipy.ndimage import binary_opening, binary_closing
                 binary_image = binary_opening(binary_image, iterations=1)
                 binary_image = binary_closing(binary_image, iterations=1)
                 
                 x_min, x_max = x_points.min(), x_points.max()
                 y_min, y_max = y_points.min(), y_points.max()
-            
-            # IMPROVED PROJECTION-BASED DETECTION
-            # Project binary image to find peaks with edge consideration
-            
-            # Weight the projections to emphasize edge regions
+
             rows, cols = binary_image.shape
-            
-            # Create weight matrices that give more importance to edge regions
+
             row_weights = np.ones(rows)
             col_weights = np.ones(cols)
-            
-            # Boost edge regions (first and last 20% of each dimension)
+
             edge_boost = 1.5
             edge_size_rows = max(1, rows // 5)
             edge_size_cols = max(1, cols // 5)
@@ -1902,47 +1326,38 @@ class UnifiedInterface(QMainWindow):
             row_weights[-edge_size_rows:] *= edge_boost
             col_weights[:edge_size_cols] *= edge_boost
             col_weights[-edge_size_cols:] *= edge_boost
-            
-            # Apply weighted projections
+
             x_projection = np.sum(binary_image * row_weights[:, np.newaxis], axis=0)
             y_projection = np.sum(binary_image * col_weights[np.newaxis, :], axis=1)
-            
-            # Find peaks in projections
+
             from scipy.signal import find_peaks
-            
-            # Get expected grid dimensions
+
             resolution_category = self.calculate_resolution()
             expected_rows, expected_cols = self.get_expected_plots(resolution_category)
-            
-            # Calculate parameters with edge consideration
-            min_distance_x = max(5, binary_image.shape[1] // (expected_cols + 3))  # More lenient
-            min_distance_y = max(5, binary_image.shape[0] // (expected_rows + 3))  # More lenient
-            
-            # Find peaks with lower thresholds to catch edge plots
-            x_height_threshold = np.max(x_projection) * 0.15  # Reduced from 0.25
-            y_height_threshold = np.max(y_projection) * 0.15  # Reduced from 0.25
+
+            min_distance_x = max(5, binary_image.shape[1] // (expected_cols + 3))
+            min_distance_y = max(5, binary_image.shape[0] // (expected_rows + 3))
+
+            x_height_threshold = np.max(x_projection) * 0.15 
+            y_height_threshold = np.max(y_projection) * 0.15 
             
             x_peaks, _ = find_peaks(x_projection, height=x_height_threshold, distance=min_distance_x)
             y_peaks, _ = find_peaks(y_projection, height=y_height_threshold, distance=min_distance_y)
-            
-            # Convert to physical coordinates
+
             if len(x_peaks) > 0 and len(y_peaks) > 0:
                 x_positions = x_min + (x_peaks / (binary_image.shape[1] - 1)) * (x_max - x_min)
                 y_positions = y_min + (y_peaks / (binary_image.shape[0] - 1)) * (y_max - y_min)
-                
-                # Create grid intersections
+
                 self.barycenters = []
                 for x_pos in x_positions:
                     for y_pos in y_positions:
                         self.barycenters.append((x_pos, y_pos))
             else:
                 self.barycenters = []
-            
-            # Visualize
+
             self.figure.clear()
             ax = self.figure.add_subplot(111)
-            
-            # Display binary image
+
             im = ax.imshow(
                 binary_image.astype(float),
                 cmap='gray',
@@ -1953,18 +1368,15 @@ class UnifiedInterface(QMainWindow):
                 vmin=0,
                 vmax=1
             )
-            
-            # Mark detected centroids
+
             if self.barycenters:
                 centroid_x = [p[0] for p in self.barycenters]
                 centroid_y = [p[1] for p in self.barycenters]
                 ax.scatter(centroid_x, centroid_y, color='red', marker='x', s=80, linewidths=2.5)
             
             ax.grid(False)
-            
-            # Title shows correction status
-            correction_status = " (Tilt Corrected)" if hasattr(self, 'corrected_grid') and self.corrected_grid is not None else ""
-            ax.set_title(f"Pics détectés: {len(self.barycenters)}", fontsize=14, fontweight="bold")
+
+            ax.set_title(f"Pics détectés : {len(self.barycenters)}", fontsize=14, fontweight="bold")
             ax.set_xlabel("X (μm)", fontsize=12)
             ax.set_ylabel("Y (μm)", fontsize=12)
             
@@ -1972,44 +1384,38 @@ class UnifiedInterface(QMainWindow):
             ax.set_facecolor('white')
             self.figure.tight_layout()
             self.canvas.draw()
-            
-            correction_note = " (using tilt-corrected data)" if hasattr(self, 'corrected_grid') and self.corrected_grid is not None else ""
+
             self.statusBar().showMessage(f"Détectés {len(self.barycenters)} pics")
             
         except Exception as e:
-            self.statusBar().showMessage(f"Error in plot detection: {str(e)}")
+            self.statusBar().showMessage(f"Erreur : {str(e)}")
             import traceback
             traceback.print_exc()
 
     def get_expected_plots(self, resolution_category):
-        """Get expected number of plots based on corrected resolution categories"""
         if resolution_category == "*2.5":
-            return (8, 10)  # 8 rows x 10 cols = 80 plots (large area, low mag)
+            return (8, 10)
         elif resolution_category == "*5":  
-            return (5, 6)   # 5 rows x 6 cols = 30 plots (medium area)
+            return (5, 6)
         elif resolution_category == "*10":
-            return (3, 3)   # 3 rows x 3 cols = 9 plots (small area, high mag)
+            return (3, 3) 
         elif resolution_category == "*25":
-            return (1, 1)   # 1 row x 1 col = 1 plot (very small area, highest mag)
+            return (1, 1)
         else:
-            return (6, 8)   # Default
+            return (6, 8)   
         
     def generate_regular_grid(self, resolution_category):
-        """Generate a regular grid of plot positions"""
         expected_rows, expected_cols = self.get_expected_plots(resolution_category)
         
         x_min, x_max = self.x_grid.min(), self.x_grid.max()
         y_min, y_max = self.y_grid.min(), self.y_grid.max()
-        
-        # Create margins
+
         x_margin = (x_max - x_min) * 0.05
         y_margin = (y_max - y_min) * 0.05
-        
-        # Calculate step sizes
+
         x_step = (x_max - x_min - 2 * x_margin) / (expected_cols - 1) if expected_cols > 1 else 0
         y_step = (y_max - y_min - 2 * y_margin) / (expected_rows - 1) if expected_rows > 1 else 0
-        
-        # Generate grid points
+
         barycenters = []
         for col in range(expected_cols):
             for row in range(expected_rows):
@@ -2020,148 +1426,143 @@ class UnifiedInterface(QMainWindow):
         return barycenters
     
     def detect_levels(self):
-        """Improved grid detection to identify X and Y levels that align with detected plots"""
+        """Detecter les niveaux de la grille"""
+        from matplotlib.lines import Line2D 
+        
+        self.reset_viz_label_on_other_actions()
         if self.binary_grid is None or self.points is None:
             self.statusBar().showMessage("Erreur : Grille binaire ou points manquants.")
             return
 
         if not hasattr(self, "barycenters") or not self.barycenters:
             self.statusBar().showMessage(
-                "Aucun barycentre détecté. Veuillez d'abord exécuter la détection de plot."
+                "Aucun barycentre détecté. Veuillez d'abord exécuter la détection de plots."
             )
             return
 
-        # Create progress indicator
-        self.progress_bar.setValue(0)
-        self.progress_bar.setFormat("Détection de grille: %p%")
-        QApplication.processEvents()
+        self._update_progress(0, " %p%")
 
         try:
-            # Extract the barycenters into x and y arrays
             if len(self.barycenters) > 0 and isinstance(self.barycenters[0], tuple):
-                # Barycenters are stored as tuples
                 centers_x = [p[0] for p in self.barycenters]
                 centers_y = [p[1] for p in self.barycenters]
-            elif len(self.barycenters) > 0 and isinstance(
-                self.barycenters[0], np.ndarray
-            ):
-                # Barycenters are stored as numpy arrays
+            elif len(self.barycenters) > 0 and isinstance(self.barycenters[0], np.ndarray):
                 centers_x = [p[0] for p in self.barycenters]
                 centers_y = [p[1] for p in self.barycenters]
             else:
                 self.statusBar().showMessage("Format de barycentre non valide.")
-                self.progress_bar.setValue(100)
-                QApplication.processEvents()
-                # Reset progress bar format after a short delay
-                QTimer.singleShot(1000, lambda: self.progress_bar.setFormat("%p%"))
-                QTimer.singleShot(1500, lambda: self.progress_bar.setValue(0))
+                self._update_progress(100)
+                QTimer.singleShot(1000, lambda: self._update_progress(0))
                 return
 
-            print(f"Traitement des barycentres {len(centers_x)} pour la détection de grille")
-            self.progress_bar.setValue(20)
+            print(f"Traitement des {len(centers_x)} barycentres pour la détection de grille")
+            self._update_progress(20)
 
-            # STEP 1: Identify unique X and Y coordinates from barycenters
-            # Function to cluster nearby values
-            def cluster_coordinates(coords, tolerance=0.005):
+            def cluster_coordinates(coords, tolerance=0.005): 
                 if not coords:
                     return []
-                    
-                # Sort coordinates
+
                 sorted_coords = sorted(coords)
-                
-                # Initialize clusters with the first coordinate
+
                 clusters = [[sorted_coords[0]]]
-                
-                # Cluster similar coordinates
+
                 for coord in sorted_coords[1:]:
-                    # If close to the last cluster, add to it
                     if abs(coord - clusters[-1][-1]) < tolerance:
                         clusters[-1].append(coord)
                     else:
-                        # Otherwise, start a new cluster
                         clusters.append([coord])
-                
-                # Calculate the average for each cluster
+
                 cluster_centers = [sum(cluster) / len(cluster) for cluster in clusters]
                 
                 return cluster_centers
-            
-            # Get unique X and Y coordinates by clustering
+
             unique_x = cluster_coordinates(centers_x)
             unique_y = cluster_coordinates(centers_y)
             
-            self.progress_bar.setValue(40)
+            self._update_progress(40)
+
+            y_levels = []  
+            x_levels = []  
             
-            # STEP 2: Create grid lines using these unique coordinates
-            y_levels = []  # Format will be [(a, b), ...] where y = ax + b
-            x_levels = []  # Format will be [(a, b), ...] where x = ay + b
-            
-            # For each unique Y coordinate, create a horizontal line (y = ax + b)
+            # Pour chaque coordonnée Y unique, créer une ligne horizontale (y = ax + b)
             for y_coord in unique_y:
-                # For a horizontal line, a=0, b=y_coord
                 y_levels.append((0, y_coord))
             
-            # For each unique X coordinate, create a vertical line (x = ay + b)
+            # Pour chaque coordonnée X unique, créer une ligne verticale (x = ay + b)
             for x_coord in unique_x:
-                # For a vertical line, a=0, b=x_coord
                 x_levels.append((0, x_coord))
-            
-            self.progress_bar.setValue(60)
-            
-            # Store the detected levels
-            self.detected_levels = {"y_levels": y_levels, "x_levels": x_levels}
 
-            # Update the UI
+            # Les lignes medianes sont les lignes des murs des cavités
+            median_y_levels = []
+            median_x_levels = []
+
+            if len(unique_y) > 1:
+                for i in range(len(unique_y) - 1):
+                    middle_y = (unique_y[i] + unique_y[i + 1]) / 2
+                    median_y_levels.append((0, middle_y))
+
+            if len(unique_x) > 1:
+                for i in range(len(unique_x) - 1):
+                    middle_x = (unique_x[i] + unique_x[i + 1]) / 2
+                    median_x_levels.append((0, middle_x))
+            
+            self._update_progress(60)
+
+            self.detected_levels = {
+                "y_levels": y_levels, 
+                "x_levels": x_levels,
+                "median_y_levels": median_y_levels,
+                "median_x_levels": median_x_levels
+            }
+
             self.level_combo.clear()
-            self.level_combo.addItems(
-                [
-                    f"Ligne en Y {i+1}: A={a:.2f}, B={b:.2f}"
-                    for i, (a, b) in enumerate(y_levels)
-                ]
-                + [
-                    f"Ligne en X {i+1}: A={a:.2f}, B={b:.2f}"
-                    for i, (a, b) in enumerate(x_levels)
-                ]
-            )
-
-            self.progress_bar.setValue(80)
             
-            # VISUALIZATION SECTION - Using axhline and axvline for SINGLE LINES
+            # Niveaux Y en bleu
+            for i, (a, b) in enumerate(y_levels):
+                level_text = f"Ligne en Y {i+1}: A={a:.2f}, B={b:.2f}"
+                self.level_combo.addItem(level_text)
+                item_index = self.level_combo.count() - 1
+                self.level_combo.setItemData(item_index, QColor(0, 0, 255), Qt.ForegroundRole)
+            
+            # Lignes médianes Y en rose
+            for i, (a, b) in enumerate(median_y_levels):
+                level_text = f"Ligne médiane Y {i+1}: A={a:.2f}, B={b:.2f}"
+                self.level_combo.addItem(level_text)
+                item_index = self.level_combo.count() - 1
+                self.level_combo.setItemData(item_index, QColor(238, 130, 238), Qt.ForegroundRole)
+            
+            # Niveaux X en vert  
+            for i, (a, b) in enumerate(x_levels):
+                level_text = f"Ligne en X {i+1}: A={a:.2f}, B={b:.2f}"
+                self.level_combo.addItem(level_text)
+                item_index = self.level_combo.count() - 1
+                self.level_combo.setItemData(item_index, QColor(0, 128, 0), Qt.ForegroundRole)
+            
+            # Lignes médianes X en orange
+            for i, (a, b) in enumerate(median_x_levels):
+                level_text = f"Ligne médiane X {i+1}: A={a:.2f}, B={b:.2f}"
+                self.level_combo.addItem(level_text)
+                item_index = self.level_combo.count() - 1
+                self.level_combo.setItemData(item_index, QColor(255, 165, 0), Qt.ForegroundRole)
+
+            self._update_progress(80)
+
             self.figure.clear()
             ax = self.figure.add_subplot(111)
             ax.set_facecolor('black')
             self.figure.patch.set_facecolor('black')
 
-            # Get data bounds
-            x_min, x_max = self.points[:, 0].min(), self.points[:, 0].max()
-            y_min, y_max = self.points[:, 1].min(), self.points[:, 1].max()
-            
-            # Set the axes limits
+            x, y, z = self._get_stl_points()
+            x_min, x_max = x.min(), x.max()
+            y_min, y_max = y.min(), y.max()
+
             ax.set_xlim(x_min, x_max)
             ax.set_ylim(y_min, y_max)
 
-            # Plot Y levels (horizontal blue lines) - Using axhline for EACH LEVEL
-            for a, b in y_levels:
-                # b is the y-coordinate
-                ax.axhline(y=b, color='blue', linewidth=2.5)
-                
-            # Plot X levels (vertical green lines) - Using axvline for EACH LEVEL  
-            for a, b in x_levels:
-                # b is the x-coordinate
-                ax.axvline(x=b, color='green', linewidth=2.5)
+            self.interactive_grid.setup_interactive_plot(ax, self.detected_levels, centers_x, centers_y)
 
-            # Plot the barycenters (the plots)
-            ax.scatter(
-                centers_x, 
-                centers_y, 
-                color="red", 
-                s=60, 
-                label="Barycentres de plots"
-            )
-
-            # Set title and labels
             ax.set_title(
-                "Grille détectée (niveaux X et Y)",
+                "Grille détectée",
                 fontsize=14,
                 fontweight="bold",
                 color="white"
@@ -2170,8 +1571,6 @@ class UnifiedInterface(QMainWindow):
             ax.set_ylabel("Y (μm)", fontsize=12, color="white")
             ax.tick_params(colors="white")
 
-            # Create legend with better visibility
-            from matplotlib.lines import Line2D
             legend_elements = [
                 Line2D(
                     [0],
@@ -2183,263 +1582,111 @@ class UnifiedInterface(QMainWindow):
                     markeredgecolor='white',
                     label="Barycentres de plots",
                 ),
-                Line2D([0], [0], color="blue", linestyle="-", linewidth=2.5, label="Niveaux Y"),
-                Line2D([0], [0], color="green", linestyle="-", linewidth=2.5, label="Niveaux X"),
+                Line2D([0], [0], color="blue", linestyle="-", linewidth=2.5, label="Niveaux Y (bleu)"),
+                Line2D([0], [0], color="green", linestyle="-", linewidth=2.5, label="Niveaux X (vert)"),
+                Line2D([0], [0], color="violet", linestyle="-", linewidth=3, label="Lignes médianes Y (rose)"),
+                Line2D([0], [0], color="orange", linestyle="-", linewidth=3, label="Lignes médianes X (orange)"),
             ]
             legend = ax.legend(handles=legend_elements, loc="upper right", framealpha=0.9)
             for text in legend.get_texts():
                 text.set_color("black")
 
             self.canvas.draw()
-            self.progress_bar.setValue(100)
-            QApplication.processEvents()
-            # Reset progress bar format after a short delay
-            QTimer.singleShot(1000, lambda: self.progress_bar.setFormat("%p%"))
-            QTimer.singleShot(1500, lambda: self.progress_bar.setValue(0))
+            self._update_progress(100)
+            QTimer.singleShot(1000, lambda: self._update_progress(0))
 
+            total_lines = len(y_levels) + len(x_levels) + len(median_y_levels) + len(median_x_levels)
             self.statusBar().showMessage(
-                f"{len(y_levels)} niveaux Y et {len(x_levels)} niveaux X détectés"
+                f"{len(y_levels)} niveaux Y, {len(x_levels)} niveaux X, "
+                f"{len(median_y_levels)} médianes Y, {len(median_x_levels)} médianes X détectés"
             )
 
         except Exception as e:
-            self.progress_bar.setValue(100)
-            QApplication.processEvents()
-            # Reset progress bar format after a short delay
-            QTimer.singleShot(1000, lambda: self.progress_bar.setFormat("%p%"))
-            QTimer.singleShot(1500, lambda: self.progress_bar.setValue(0))
-            self.statusBar().showMessage(f"Erreur dans la détection de la grille : {str(e)}")
-            print(f"Erreur dans la détection de la grille : {str(e)}")
+            self._update_progress(100)
+            QTimer.singleShot(1000, lambda: self._update_progress(0))
+            self.statusBar().showMessage(f"Erreur : {str(e)}")
+            print(f"Erreur : {str(e)}")
             import traceback
             traceback.print_exc()
 
     def view_signal(self):
-        """Display signal profile without height and width calculations"""
+        """Afficher le signal sans filtre"""
         try:
-            # VALIDATION
             if self.points is None or len(self.points) == 0:
                 self.statusBar().showMessage("Veuillez d'abord charger les données STL !")
                 return
-                
-            # PARSE LEVEL
+
             level_text = self.level_combo.currentText()
-            match = re.search(r'A=([-\d.]+).*B=([-\d.]+)', level_text)
-            if not match:
-                self.statusBar().showMessage("Format de niveau invalide")
-                return
-                
-            a, b = float(match.group(1)), float(match.group(2))
-            
-            # Extract level name and parameters for status and UI updates
-            if "Ligne en Y" in level_text:
-                base_text = f"Ligne en Y {level_text.split('Ligne en Y')[1].split(':')[0].strip()}"
-            elif "Ligne en X" in level_text:
-                base_text = f"Ligne en X {level_text.split('Ligne en X')[1].split(':')[0].strip()}"
-            elif "Line in Y" in level_text:
-                base_text = f"Line in Y {level_text.split('Line in Y')[1].split(':')[0].strip()}"
-            elif "Line in X" in level_text:
-                base_text = f"Line in X {level_text.split('Line in X')[1].split(':')[0].strip()}"
-            else:
-                base_text = level_text
-                
-            # Include A and B parameters
-            title_text = f"{base_text} (A={a:.4f}, B={b:.4f})"
-            
-            # Update the viz_label text (this label was added in setup_ui)
-            try:
-                # First check if the label exists, if not, create it
-                if not hasattr(self, 'viz_label'):
-                    # Find the viz_frame that contains the plotting canvas
-                    for child in self.findChildren(QFrame):
-                        if hasattr(child, 'layout') and child.layout() is not None:
-                            for i in range(child.layout().count()):
-                                item = child.layout().itemAt(i)
-                                if item is not None and item.widget() == self.canvas:
-                                    # This is the viz_frame, find the viz_label position
-                                    viz_label_exists = False
-                                    for j in range(child.layout().count()):
-                                        item = child.layout().itemAt(j)
-                                        if item is not None and item.widget() is not None and isinstance(item.widget(), QLabel) and "Analyse 2D" in item.widget().text():
-                                            viz_label_exists = True
-                                            # Create our title label
-                                            self.viz_label = QLabel(f"Profil du signal: {title_text}")
-                                            self.viz_label.setAlignment(Qt.AlignCenter)
-                                            self.viz_label.setStyleSheet(
-                                                "font-size: 14px; font-weight: bold; color: black; padding: 4px;"
-                                            )
-                                            # Insert it after the "Analyse 2D" label
-                                            child.layout().insertWidget(j+1, self.viz_label)
-                                            break
-                                    
-                                    # If viz_label doesn't exist, add it at the top as fallback
-                                    if not viz_label_exists:
-                                        self.viz_label = QLabel(f"Profil du signal: {title_text}")
-                                        self.viz_label.setAlignment(Qt.AlignCenter)
-                                        self.viz_label.setStyleSheet(
-                                            "font-size: 14px; font-weight: bold; color: black; padding: 4px;"
-                                        )
-                                        child.layout().insertWidget(0, self.viz_label)
-                                    break
-                else:
-                    # Update existing label
-                    self.viz_label.setText(f"Profil du signal: {title_text}")
-                    
-                    # Try to ensure it's below the Analyse 2D label if it exists
-                    parent = self.viz_label.parent()
-                    if parent and hasattr(parent, 'layout') and parent.layout() is not None:
-                        layout = parent.layout()
-                        viz_label_index = -1
-                        analyse_label_index = -1
-                        
-                        # Find the indices of our labels
-                        for i in range(layout.count()):
-                            item = layout.itemAt(i)
-                            if item and item.widget() == self.viz_label:
-                                viz_label_index = i
-                            elif item and item.widget() and isinstance(item.widget(), QLabel) and "Analyse 2D" in item.widget().text():
-                                analyse_label_index = i
-                        
-                        # If our label is before the Analyse 2D label, move it
-                        if viz_label_index >= 0 and analyse_label_index >= 0 and viz_label_index < analyse_label_index:
-                            widget = layout.takeAt(viz_label_index).widget()
-                            layout.insertWidget(analyse_label_index + 1, widget)
-            except Exception as label_error:
-                print(f"Error updating viz_label: {str(label_error)}")
-                # Continue even if updating the label fails
-                pass
-            
-            # DATA EXTRACTION
-            if "Ligne en Y" in level_text or "Line in Y" in level_text:
-                x = self.points[:, 0]
-                z = self.points[:, 2]
-                distances = np.abs(self.points[:, 1] - (a * x + b))
-                axis_label = "X (µm)"
-                mode = "Y"
-            else:  # X line
-                y = self.points[:, 1]
-                z = self.points[:, 2]
-                distances = np.abs(self.points[:, 0] - (a * y + b))
-                axis_label = "Y (µm)"
-                mode = "X"
-                
-            # FILTERING - Use more points for better visualization
-            tolerance = 0.2  # Increased tolerance to get more points
-            mask = distances <= tolerance
-            
-            if mode == "Y":
-                filtered_axis = x[mask]
-            else:
-                filtered_axis = y[mask]
-                
-            filtered_z = z[mask]
-            
-            if len(filtered_axis) == 0:
-                self.statusBar().showMessage("Aucun point trouvé près du niveau sélectionné")
-                return
-                
-            # Sort points by axis position
-            sort_indices = np.argsort(filtered_axis)
-            filtered_axis = filtered_axis[sort_indices]
-            filtered_z = filtered_z[sort_indices]
-            
-            # Convert to micrometers
-            filtered_axis_um = filtered_axis * 1000  # mm to µm
-            filtered_z_um = filtered_z * 1000  # mm to µm
-            
-            # BINNING to create a cleaner signal
-            bin_count = 500  # High resolution
-            axis_min = np.min(filtered_axis_um)
-            axis_max = np.max(filtered_axis_um)
-            
-            bins = np.linspace(axis_min, axis_max, bin_count + 1)
-            bin_centers = (bins[:-1] + bins[1:]) / 2
-            
-            binned_z = np.zeros(bin_count)
-            binned_counts = np.zeros(bin_count)
-            
-            # Accumulate Z values into bins
-            for i in range(len(filtered_axis_um)):
-                bin_idx = np.clip(int((filtered_axis_um[i] - axis_min) / (axis_max - axis_min) * bin_count), 0, bin_count - 1)
-                binned_z[bin_idx] += filtered_z_um[i]
-                binned_counts[bin_idx] += 1
-            
-            # Calculate average Z for each bin, handle empty bins
-            mask = binned_counts > 0
-            binned_z[mask] = binned_z[mask] / binned_counts[mask]
-            
-            # Handle empty bins by interpolation
-            if np.any(~mask) and np.any(mask):
-                valid_indices = np.where(mask)[0]
-                empty_indices = np.where(~mask)[0]
-                
-                # Only interpolate if we have enough valid points
-                if len(valid_indices) > 1:
-                    from scipy.interpolate import interp1d
-                    
-                    # Create interpolator from valid data
-                    f = interp1d(bin_centers[valid_indices], binned_z[valid_indices], 
-                                  bounds_error=False, fill_value="extrapolate")
-                    
-                    # Fill empty bins
-                    binned_z[empty_indices] = f(bin_centers[empty_indices])
-            
-            # Apply light smoothing to reduce noise but preserve key features
-            from scipy.ndimage import gaussian_filter1d
-            smoothed_z = gaussian_filter1d(binned_z, sigma=1.0)
-            
-            # PLOTTING
+
+            mode, a, b = self._parse_level_text(level_text)
+
+            axis_values, z_signal, axis_label = self._generate_signal_data(mode, a, b)
+
+            if len(z_signal) > 5:
+
+                z_signal, axis_values = self.detect_edge_artifacts(z_signal, axis_values)
+
             self.figure.clear()
             ax = self.figure.add_subplot(111)
-            
-            # Find the main signal region (exclude the drops at the beginning and end)
-            z_threshold = np.percentile(smoothed_z, 15)  # Use 15th percentile to identify baseline
-            valid_signal = smoothed_z > z_threshold
-            
-            if np.any(valid_signal):
-                valid_indices = np.where(valid_signal)[0]
-                start_idx = max(0, valid_indices[0] - 5)  # Add small margin
-                end_idx = min(len(smoothed_z) - 1, valid_indices[-1] + 5)
-                
-                # Plot only the valid signal portion
-                ax.plot(bin_centers[start_idx:end_idx], smoothed_z[start_idx:end_idx], 'b-', lw=1.5)
-                
-                # Adjust axis limits to focus on the valid signal
-                x_min = bin_centers[start_idx]
-                x_max = bin_centers[end_idx-1]
-                margin_x = (x_max - x_min) * 0.05
-                ax.set_xlim(x_min - margin_x, x_max + margin_x)
+
+            ax.set_facecolor('white')
+            self.figure.patch.set_facecolor('white')
+
+            for spine in ax.spines.values():
+                spine.set_visible(False)
+
+            if "médiane" in level_text.lower():
+                if "médiane Y" in level_text:
+                    line_color = "violet"
+                else:  # médiane X
+                    line_color = "orange"
             else:
-                # If no valid signal found, plot everything
-                ax.plot(bin_centers, smoothed_z, 'b-', lw=1.5)
+                if mode == "Y":
+                    line_color = "blue"
+                else:  # mode == "X"
+                    line_color = "green"
+
+            ax.plot(axis_values, z_signal, color=line_color, linewidth=2.0, alpha=0.9)
+
+            ax.grid(True, linestyle='-', alpha=0.15, color='lightgray')
+
+            if len(axis_values) > 1:
+                axis_range = axis_values.max() - axis_values.min()
+                z_range = z_signal.max() - z_signal.min()
+                
+                ax.set_xlim(axis_values.min() - axis_range*0.02, 
+                        axis_values.max() + axis_range*0.02)
+                
+                if z_range > 0:
+                    ax.set_ylim(z_signal.min() - z_range*0.1, 
+                            z_signal.max() + z_range*0.1)
+
+            ax.tick_params(axis='both', which='major', labelsize=11, colors='black')
+
+            ax.set_xlabel(axis_label, fontsize=12, fontweight='bold', color='black')
+            ax.set_ylabel("Z (µm)", fontsize=12, fontweight='bold', color='black')
+
+            if mode == "Y":
+                equation_title = f"Signal : Y = {a:.2f}X + {b:.2f}"
+            else:
+                equation_title = f"Signal : X = {a:.2f}Y + {b:.2f}"
             
-            # Configure grid
-            ax.grid(True, linestyle='-', alpha=0.3, color='lightgray')
-            
-            # Set z limits with reasonable margins
-            valid_z = smoothed_z[valid_signal] if np.any(valid_signal) else smoothed_z
-            z_min = np.min(valid_z) - (np.max(valid_z) - np.min(valid_z)) * 0.1
-            z_max = np.max(valid_z) + (np.max(valid_z) - np.min(valid_z)) * 0.05
-            ax.set_ylim(z_min, z_max)
-            
-            # Label axes
-            ax.set_xlabel(axis_label, fontsize=12)
-            ax.set_ylabel("Z (µm)", fontsize=12)
-            
-            # Use tight layout to maximize plot area since we're not using matplotlib title
-            self.figure.tight_layout()
-            
-            # Draw the canvas
+            ax.set_title(equation_title, fontsize=14, fontweight='bold', color=line_color)
+
+            self.figure.tight_layout(pad=1.0)
+
             self.canvas.draw()
             
-            # Update status bar
-            self.statusBar().showMessage(f"Profil du signal affiché pour {title_text}")
+            self.statusBar().showMessage(f"Signal affiché pour {equation_title}")
             
         except Exception as e:
-            self.statusBar().showMessage(f"Erreur lors de l'affichage du signal : {str(e)}")
+            self.statusBar().showMessage(f"Erreur : {str(e)}")
             import traceback
             traceback.print_exc()
 
     def apply_filter(self):
-        """Apply enhanced robust Gaussian filter while preserving signal structure"""
+        """Appliquer un filtre gaussien robuste sur le signal"""
+        self.reset_viz_label_on_other_actions()
         selected_level = self.level_combo.currentText()
         if not selected_level or not hasattr(self, "points") or self.points is None:
             self.statusBar().showMessage(
@@ -2448,176 +1695,82 @@ class UnifiedInterface(QMainWindow):
             return
 
         try:
-            # Parse level parameters
-            import re
-            match = re.search(r'A=([-\d.]+).*B=([-\d.]+)', selected_level)
-            if match:
-                a = float(match.group(1))
-                b = float(match.group(2))
-            else:
-                self.statusBar().showMessage(f"Impossible d'analyser le niveau : {selected_level}")
+
+            mode, a, b = self._parse_level_text(selected_level)
+
+            axis_values, original_signal, axis_label = self._generate_signal_data(mode, a, b)
+
+            if len(axis_values) == 0:
+                self.statusBar().showMessage("Aucune donnée trouvée après le binning")
                 return
 
-            # Determine mode from level string
-            if "Line in Y" in selected_level or "Ligne en Y" in selected_level:
-                mode = "Y"
-            elif "Line in X" in selected_level or "Ligne en X" in selected_level:
-                mode = "X"
-            else:
-                self.statusBar().showMessage(f"Format de niveau non reconnu : {selected_level}")
-                return
+            filtered_signal = gaussian_filter1d(original_signal, sigma=1.5)
 
-            # Extract points
-            x, y, z = self.points[:, 0], self.points[:, 1], self.points[:, 2]
+            original_signal, axis_values = self.detect_edge_artifacts(original_signal, axis_values)
+            filtered_signal, axis_values = self.detect_edge_artifacts(filtered_signal, axis_values)
 
-            # Calculate distances based on mode
-            tolerance = 0.01
-            if mode == "X":
-                distances = np.abs(x - (a * y + b))
-            elif mode == "Y":
-                distances = np.abs(y - (a * x + b))
-
-            # Filter points near the level
-            mask = distances <= tolerance
-            x_filtered, y_filtered, z_filtered = x[mask], y[mask], z[mask]
-
-            if len(x_filtered) == 0:
-                self.statusBar().showMessage("Aucun point trouvé pour le niveau sélectionné")
-                return
-
-            # Process points based on mode with binning approach
-            if mode == "Y":
-                # Sort the points by x coordinate
-                sorted_indices = np.argsort(x_filtered)
-                sorted_x = x_filtered[sorted_indices]
-                sorted_z = z_filtered[sorted_indices]
-
-                # Bin the points to ensure we get data at regular intervals
-                bin_size = 0.005  # Smaller bins for higher resolution
-                x_min, x_max = sorted_x.min(), sorted_x.max()
-                num_bins = int((x_max - x_min) / bin_size) + 1
-
-                bin_x = []
-                bin_z = []
-
-                for i in range(num_bins):
-                    bin_start = x_min + i * bin_size
-                    bin_end = x_min + (i + 1) * bin_size
-
-                    mask = (sorted_x >= bin_start) & (sorted_x < bin_end)
-                    if np.any(mask):
-                        bin_values = sorted_z[mask]
-                        bin_x.append((bin_start + bin_end) / 2)
-                        bin_z.append(np.mean(bin_values))  # Use mean for regular signal
-
-                axis_values = np.array(bin_x)
-                original_signal = np.array(bin_z)
-
-            elif mode == "X":
-                # Similar processing for X mode
-                sorted_indices = np.argsort(y_filtered)
-                sorted_y = y_filtered[sorted_indices]
-                sorted_z = z_filtered[sorted_indices]
-
-                bin_size = 0.005  # Smaller bins
-                y_min, y_max = sorted_y.min(), sorted_y.max()
-                num_bins = int((y_max - y_min) / bin_size) + 1
-
-                bin_y = []
-                bin_z = []
-
-                for i in range(num_bins):
-                    bin_start = y_min + i * bin_size
-                    bin_end = y_min + (i + 1) * bin_size
-
-                    mask = (sorted_y >= bin_start) & (sorted_y < bin_end)
-                    if np.any(mask):
-                        bin_values = sorted_z[mask]
-                        bin_y.append((bin_start + bin_end) / 2)
-                        bin_z.append(np.mean(bin_values))  # Use mean for regular signal
-
-                axis_values = np.array(bin_y)
-                original_signal = np.array(bin_z)
-
-            # Apply selective Gaussian filter that preserves peaks
-            def selective_gaussian_filter(signal, sigma=0.3):
-                from scipy.ndimage import gaussian_filter1d
-                from scipy.signal import find_peaks
-                
-                # Detect peaks in the signal
-                peaks, _ = find_peaks(signal, prominence=0.001, distance=10)
-                
-                # Create a mask for regions near peaks
-                peak_mask = np.zeros_like(signal, dtype=bool)
-                for peak in peaks:
-                    # Mark region around peak to preserve
-                    radius = 5  # Number of points to preserve around peak
-                    start = max(0, peak - radius)
-                    end = min(len(signal), peak + radius + 1)
-                    peak_mask[start:end] = True
-                
-                # Apply regular Gaussian filter
-                smooth_signal = gaussian_filter1d(signal, sigma=sigma)
-                
-                # Create hybrid signal - keep original at peaks, filtered elsewhere
-                hybrid_signal = np.copy(signal)
-                hybrid_signal[~peak_mask] = smooth_signal[~peak_mask]
-                
-                return hybrid_signal, peak_mask
-            
-            # Apply targeted filtering
-            filtered_signal, peak_mask = selective_gaussian_filter(original_signal, sigma=0.3)
-
-            # Display results
             self.figure.clear()
             ax = self.figure.add_subplot(111)
 
-            # Plot original signal with lower opacity
+            ax.set_facecolor('white')
+            self.figure.patch.set_facecolor('white')
+
+            for spine in ax.spines.values():
+                spine.set_visible(False)
+
             ax.plot(
                 axis_values,
                 original_signal,
                 "b-",
-                linewidth=1.5,
-                alpha=0.5,
+                linewidth=2.0,
+                alpha=0.7,
                 label="Signal original",
             )
 
-            # Plot filtered signal with higher opacity
             ax.plot(
                 axis_values,
                 filtered_signal,
                 "r-",
-                linewidth=1.5,
-                label=f"Signal filtré (σ=0.3)",
+                linewidth=2.0,
+                alpha=0.9,
+                label=f"Signal filtré (σ=1.5)",
             )
 
+            ax.set_xlabel(axis_label, fontsize=12, fontweight='bold')
+            ax.set_ylabel("Z (µm)", fontsize=12, fontweight='bold')
+
             if mode == "Y":
-                ax.set_xlabel("X (mm)", fontsize=12)
-                ax.set_ylabel("Z (mm)", fontsize=12)
-                ax.set_title(
-                    f"Signal filtré pour Y = {a:.2f}X + {b:.2f}", fontsize=14, fontweight="bold"
-                )
+                title = f"Signal filtré pour Y = {a:.2f}X + {b:.2f}"
             elif mode == "X":
-                ax.set_xlabel("Y (mm)", fontsize=12)
-                ax.set_ylabel("Z (mm)", fontsize=12)
-                ax.set_title(
-                    f"Signal filtré pour X = {a:.2f}Y + {b:.2f}", fontsize=14, fontweight="bold"
-                )
+                title = f"Signal filtré pour X = {a:.2f}Y + {b:.2f}"
+            
+            ax.set_title(title, fontsize=14, fontweight="bold")
 
             ax.legend()
-            ax.grid(True, linestyle="--", alpha=0.5)
+            ax.grid(True, linestyle="--", alpha=0.3)
+
+            if len(axis_values) > 1:
+                axis_range = axis_values.max() - axis_values.min()
+                z_range = original_signal.max() - original_signal.min()
+                
+                ax.set_xlim(axis_values.min() - axis_range*0.02, 
+                        axis_values.max() + axis_range*0.02)
+                
+                if z_range > 0:
+                    ax.set_ylim(original_signal.min() - z_range*0.1, 
+                            original_signal.max() + z_range*0.1)
 
             self.figure.tight_layout()
             self.canvas.draw()
-            self.statusBar().showMessage("Filtre robuste gaussien appliqué avec succès")
+            self.statusBar().showMessage(f"Filtre robuste gaussien appliqué avec succès")
 
         except Exception as e:
-            self.statusBar().showMessage(f"Erreur lors de l'application du filtre : {str(e)}")
+            self.statusBar().showMessage(f"Erreur : {str(e)}")
             import traceback
             traceback.print_exc()
 
     def analyze_periodicity(self):
-        """Analyze periodicity using FFT with enhanced visualization"""
+        self.reset_viz_label_on_other_actions()
         selected_level = self.level_combo.currentText()
         if not selected_level or not hasattr(self, "points") or self.points is None:
             self.statusBar().showMessage(
@@ -2626,144 +1779,76 @@ class UnifiedInterface(QMainWindow):
             return
 
         try:
-            # Parse level parameters
-            parts = selected_level.split(":")
-            level_params = parts[1].strip().split(", ")
-            a = float(level_params[0].replace("A=", ""))
-            b = float(level_params[1].replace("B=", ""))
+            mode, a, b = self._parse_level_text(selected_level)
 
-            # Determine mode
-            if "Line in Y" in selected_level:
-                mode = "Y"
-            elif "Line in X" in selected_level:
-                mode = "X"
-            else:
+            axis_values, original_signal, axis_label = self._generate_signal_data(mode, a, b)
+
+            if len(axis_values) == 0:
+                self.statusBar().showMessage("Aucune donnée trouvée après le binning")
                 return
 
-            # Get sigma based on resolution category
-            sigma_map = {
-                "*2.5": 0.8,
-                "*5": 2,
-                "*10": 3,
-                "*15": 4,
-                "*25": 5,
-                "*50": 8,
-                "*75": 9,
-                "*100": 10,
-            }
-            sigma = sigma_map.get(self.category_x, 0.8)
+            filtered_signal = gaussian_filter1d(original_signal, sigma=1.5)
 
-            # Get filtered signal
-            x, y, z = self.points[:, 0], self.points[:, 1], self.points[:, 2]
+            filtered_signal, axis_values = self.detect_edge_artifacts(filtered_signal, axis_values)
 
-            # Calculate distances
-            tolerance = 0.01
-            if mode == "X":
-                distances = np.abs(x - (a * y + b))
-            elif mode == "Y":
-                distances = np.abs(y - (a * x + b))
-
-            mask = distances <= tolerance
-            x_filtered, y_filtered, z_filtered = x[mask], y[mask], z[mask]
-
-            if len(x_filtered) == 0:
-                self.statusBar().showMessage("Aucun point trouvé pour le niveau sélectionné")
+            if len(filtered_signal) < 4:
+                self.statusBar().showMessage("Pas assez de points pour l'analyse FFT")
                 return
 
-            # Extract unique values and max Z
-            if mode == "X":
-                unique_y = np.unique(y_filtered)
-                max_z = np.array(
-                    [z_filtered[y_filtered == val].max() for val in unique_y]
-                )
-                axis_values = unique_y
-            elif mode == "Y":
-                unique_x = np.unique(x_filtered)
-                max_z = np.array(
-                    [z_filtered[x_filtered == val].max() for val in unique_x]
-                )
-                axis_values = unique_x
-
-            # Function to correct outliers
-            def correct_outliers(signal, threshold=1.5):
-                q1, q3 = np.percentile(signal, [25, 75])
-                iqr = q3 - q1
-                lower = q1 - threshold * iqr
-                upper = q3 + threshold * iqr
-
-                corrected = signal.copy()
-                outliers = (signal < lower) | (signal > upper)
-                corrected[outliers] = np.nan
-
-                # Handle all NaN case
-                if np.all(np.isnan(corrected)):
-                    return signal
-
-                # Interpolate NaN values
-                valid = ~np.isnan(corrected)
-                indices = np.arange(len(corrected))
-                corrected = np.interp(indices, indices[valid], corrected[valid])
-                return corrected
-
-            corrected_signal = correct_outliers(max_z)
-            filtered_signal = gaussian_filter(corrected_signal, sigma=sigma)
-
-            # Fourier Transform
             N = len(filtered_signal)
             T = axis_values[1] - axis_values[0] if len(axis_values) > 1 else 1.0
             yf = fft(filtered_signal)
             freqs = fftfreq(N, d=T)
             magnitude = np.abs(yf)
 
-            # Get positive frequencies
-            positive_freqs = freqs[freqs > 0]
-            positive_magnitude = magnitude[freqs > 0]
+            positive_mask = freqs > 0
+            positive_freqs = freqs[positive_mask]
+            positive_magnitude = magnitude[positive_mask]
 
-            # Find dominant frequency
             if len(positive_magnitude) == 0:
                 self.statusBar().showMessage("Aucune fréquence positive trouvée")
                 return
 
-            dominant_freq = positive_freqs[np.argmax(positive_magnitude)]
+            dominant_freq_idx = np.argmax(positive_magnitude)
+            dominant_freq = positive_freqs[dominant_freq_idx]
             period = 1 / dominant_freq if dominant_freq > 0 else float("inf")
 
-            # Calculate number of plots
             signal_length = axis_values[-1] - axis_values[0]
-            num_plots = math.ceil(signal_length / period)
+            num_plots = int(signal_length / period) if period > 0 and period < signal_length else 1
 
-            self.statusBar().showMessage(
-                f"Fréquence dominante : {dominant_freq:.4f} Hz, Période : {period:.4f} mm, Plots : {num_plots}"
-            )
-
-            # Plot results
             self.figure.clear()
 
-            # Time domain plot
             ax1 = self.figure.add_subplot(211)
+            ax1.set_facecolor('white')
+            self.figure.patch.set_facecolor('white')
+
             ax1.plot(
                 axis_values,
                 filtered_signal,
                 "r-",
-                linewidth=1.5,
+                linewidth=2.0,
+                alpha=0.9,
                 label="Signal filtré",
             )
             ax1.set_title(
                 "Signal filtré (domaine temporel)", fontsize=14, fontweight="bold"
             )
-            ax1.set_xlabel("Y (mm)" if mode == "X" else "X (mm)", fontsize=12)
-            ax1.set_ylabel("Z (mm)", fontsize=12)
+            ax1.set_xlabel(axis_label, fontsize=12)
+            ax1.set_ylabel("Z (µm)", fontsize=12)
             ax1.legend()
             ax1.grid(True, linestyle="--", alpha=0.5)
 
-            # Add period markers
-            if period < signal_length:
+            if period < signal_length and period > 0:
                 current_pos = axis_values[0]
-                while current_pos < axis_values[-1]:
-                    ax1.axvline(x=current_pos, color="green", alpha=0.3)
+                marker_count = 0
+                while current_pos < axis_values[-1] and marker_count < 20: 
+                    ax1.axvline(x=current_pos, color="green", alpha=0.3, linestyle='--')
                     current_pos += period
+                    marker_count += 1
 
-            # Frequency domain plot
             ax2 = self.figure.add_subplot(212)
+            ax2.set_facecolor('white')
+            
             ax2.plot(
                 positive_freqs,
                 positive_magnitude,
@@ -2784,12 +1869,11 @@ class UnifiedInterface(QMainWindow):
             ax2.legend()
             ax2.grid(True, linestyle="--", alpha=0.5)
 
-            # Add periodicity info
             periodicity_info = f"Analyse de périodicité :\n"
             periodicity_info += f"Fréquence dominante : {dominant_freq:.4f} Hz\n"
-            periodicity_info += f"Période : {period:.4f} mm\n"
-            periodicity_info += f"Longueur du signal : {signal_length:.4f} mm\n"
-            periodicity_info += f"Plots estimées : {num_plots}"
+            periodicity_info += f"Période : {period:.4f} µm\n"
+            periodicity_info += f"Longueur du signal : {signal_length:.4f} µm\n"
+            periodicity_info += f"Plots estimés : {num_plots}"
 
             ax2.text(
                 0.62,
@@ -2803,230 +1887,307 @@ class UnifiedInterface(QMainWindow):
             self.figure.tight_layout()
             self.canvas.draw()
 
-            # Store results
-            self.last_periodicity = period * 1000  # mm to μm
+            self.last_periodicity = period 
             self.last_num_plots = num_plots
 
-        except Exception as e:
-            self.statusBar().showMessage(f"Erreur lors de l'analyse de la périodicité : {str(e)}")
-
-    def calculate_heights(self):
-        """Calculate peak heights with advanced baseline detection"""
-        selected_level = self.level_combo.currentText()
-
-        # Fix this line to properly check the numpy array
-        if not selected_level or not hasattr(self, "points") or self.points is None:
             self.statusBar().showMessage(
-                "Aucun niveau sélectionné. Veuillez d'abord détecter les niveaux."
+                f"Fréquence dominante : {dominant_freq:.4f} Hz, Période : {period:.4f} µm, Plots : {num_plots}"
             )
-            return
 
+        except Exception as e:
+            self.statusBar().showMessage(f"Erreur : {str(e)}")
+            import traceback
+            traceback.print_exc()
+
+    def _calculate_heights_for_level(self, level_text, mode, a, b):
         try:
-            # Create progress indicator
-            self.progress_bar.setValue(0)
-            self.progress_bar.setFormat("Calcul des hauteurs: %p%")
-            QApplication.processEvents()
-
-            # Parse level parameters
-            parts = selected_level.split(":")
-            level_params = parts[1].strip().split(", ")
-            a = float(level_params[0].replace("A=", ""))
-            b = float(level_params[1].replace("B=", ""))
-
-            # Determine mode
-            if "Line in Y" in selected_level:
-                mode = "Y"
-            elif "Line in X" in selected_level:
-                mode = "X"
-            else:
-                self.progress_bar.setValue(100)
-                QApplication.processEvents()
-                # Reset progress bar format after a short delay
-                QTimer.singleShot(1000, lambda: self.progress_bar.setFormat("%p%"))
-                QTimer.singleShot(1500, lambda: self.progress_bar.setValue(0))
-                return
-
-            # Get sigma based on resolution category
-            sigma_map = {
-                "*2.5": 0.8,
-                "*5": 2,
-                "*10": 3,
-                "*15": 4,
-                "*25": 5,
-                "*50": 8,
-                "*75": 9,
-                "*100": 10,
-            }
-            sigma = sigma_map.get(self.category_x, 0.8)
-            self.progress_bar.setValue(10)
-
-            # Get filtered signal (same as in analyze_periodicity)
-            from scipy.signal import find_peaks
-
-            x, y, z = self.points[:, 0], self.points[:, 1], self.points[:, 2]
-
-            # Calculate distances
-            tolerance = 0.01
-            if mode == "X":
-                distances = np.abs(x - (a * y + b))
-            elif mode == "Y":
-                distances = np.abs(y - (a * x + b))
-
-            mask = distances <= tolerance
-            x_filtered, y_filtered, z_filtered = x[mask], y[mask], z[mask]
-
-            if len(x_filtered) == 0:
-                self.statusBar().showMessage("Aucun point trouvé pour le niveau sélectionné")
-                self.progress_bar.setValue(100)
-                QApplication.processEvents()
-                # Reset progress bar format after a short delay
-                QTimer.singleShot(1000, lambda: self.progress_bar.setFormat("%p%"))
-                QTimer.singleShot(1500, lambda: self.progress_bar.setValue(0))
-                return
-
-            self.progress_bar.setValue(20)
-
-            # Extract unique values and max Z
-            if mode == "X":
-                unique_y = np.unique(y_filtered)
-                max_z = np.array(
-                    [z_filtered[y_filtered == val].max() for val in unique_y]
-                )
-                axis_values = unique_y
-            elif mode == "Y":
-                unique_x = np.unique(x_filtered)
-                max_z = np.array(
-                    [z_filtered[x_filtered == val].max() for val in unique_x]
-                )
-                axis_values = unique_x
-
-            self.progress_bar.setValue(40)
-
-            # Correct outliers and apply Gaussian filter
-            def correct_outliers(signal, threshold=1.5):
-                q1, q3 = np.percentile(signal, [25, 75])
-                iqr = q3 - q1
-                lower = q1 - threshold * iqr
-                upper = q3 + threshold * iqr
-
-                corrected = signal.copy()
-                outliers = (signal < lower) | (signal > upper)
-                corrected[outliers] = np.nan
-
-                # Handle all NaN case
-                if np.all(np.isnan(corrected)):
-                    return signal
-
-                # Interpolate NaN values
-                valid = ~np.isnan(corrected)
-                indices = np.arange(len(corrected))
-                corrected = np.interp(indices, indices[valid], corrected[valid])
-                return corrected
-
-            corrected_signal = correct_outliers(max_z)
-            filtered_signal = gaussian_filter(corrected_signal, sigma=sigma)
-            self.progress_bar.setValue(60)
-
-            # Detect peaks with adaptive parameters
-            # First try with standard parameters
-            peaks, properties = find_peaks(
-                filtered_signal, prominence=0.01, height=0.21, distance=10
-            )
-
-            # If too few peaks found, try with more lenient parameters
-            if len(peaks) < 3:
-                # Calculate adaptive prominence and height thresholds based on signal stats
-                signal_range = np.max(filtered_signal) - np.min(filtered_signal)
-                prominence_threshold = max(0.005, signal_range * 0.03)
-                height_threshold = np.percentile(filtered_signal, 60)  # 60th percentile
-
-                peaks, properties = find_peaks(
-                    filtered_signal,
-                    prominence=prominence_threshold,
-                    height=height_threshold,
-                    distance=5,
-                )
-
-                self.statusBar().showMessage(
-                    f"Utilisation de la détection de pic adaptative ({len(peaks)} pics trouvés)"
-                )
-
-            self.progress_bar.setValue(70)
-
-            # Detect minima for baseline calculation
+            axis_values, original_signal, axis_label = self._generate_signal_data(mode, a, b)
+            filtered_signal = gaussian_filter1d(original_signal, sigma=1.5)
+            filtered_signal, axis_values = self.detect_edge_artifacts(filtered_signal, axis_values)
+            peaks = self._detect_peaks_in_signal(filtered_signal, axis_values)
+            
+            signal_std = np.std(filtered_signal)
             inverted_signal = -filtered_signal
-            minima, _ = find_peaks(inverted_signal, prominence=0.001, distance=1)
-            minima_z = filtered_signal[minima]
-
-            # Use 80% of the lowest minima for regression
-            percentile_80 = np.percentile(minima_z, 80)
-            valid_minima = [
-                idx for idx in minima if filtered_signal[idx] <= percentile_80
-            ]
-
-            if len(valid_minima) < 2:
-                self.statusBar().showMessage(
-                    "Minimums valides insuffisants pour la régression. Utilisation de la méthode de secours."
-                )
-                # Fallback: use lowest 20% of points for baseline
+            valleys, _ = find_peaks(inverted_signal, prominence=signal_std * 0.2, distance=len(filtered_signal) // 25)
+            
+            if len(valleys) < 3:
                 sorted_indices = np.argsort(filtered_signal)
-                num_baseline_points = max(2, int(len(filtered_signal) * 0.2))
-                valid_minima = sorted_indices[:num_baseline_points]
-
-            valid_minima = np.array(valid_minima)
-            minima_values = axis_values[valid_minima]
-            minima_z_filtered = filtered_signal[valid_minima]
-
-            self.progress_bar.setValue(80)
-
-            # Calculate regression line
-            coefficients = np.polyfit(minima_values, minima_z_filtered, 1)
-            regression_line = np.poly1d(coefficients)
-
-            # Calculate peak heights relative to regression line
-            peak_heights = []
+                num_baseline_points = max(3, int(len(filtered_signal) * 0.25))
+                valleys = sorted_indices[:num_baseline_points]
+            
+            valley_x = axis_values[valleys]
+            valley_z = filtered_signal[valleys]
+            
+            from sklearn.linear_model import RANSACRegressor
+            try:
+                ransac = RANSACRegressor(random_state=42, residual_threshold=signal_std)
+                ransac.fit(valley_x.reshape(-1, 1), valley_z)
+                regression_line = lambda x: ransac.predict(x.reshape(-1, 1))
+            except:
+                coefficients = np.polyfit(valley_x, valley_z, 1)
+                regression_line = np.poly1d(coefficients)
+            
+            heights = []
             for peak in peaks:
                 x_peak = axis_values[peak]
                 z_peak = filtered_signal[peak]
-                baseline = regression_line(x_peak)
-                height = (z_peak - baseline) * 1000.0  # mm to μm
+                baseline = regression_line(np.array([x_peak]))[0] if hasattr(regression_line(np.array([x_peak])), '__len__') else regression_line(x_peak)
+                height = z_peak - baseline
+                heights.append(height)
+            
+            return heights
+        except:
+            return []
 
-                peak_heights.append(height)
+    def _calculate_distances_for_level(self, level_text, mode, a, b):
+        try:
+            axis_values, original_signal, _ = self._generate_signal_data(mode, a, b)
+            filtered_signal = gaussian_filter1d(original_signal, sigma=1.5)
+            filtered_signal, axis_values = self.detect_edge_artifacts(filtered_signal, axis_values)
+            peaks = self._detect_peaks_in_signal(filtered_signal, axis_values)
+            
+            signal_std = np.std(filtered_signal)
+            inverted_signal = -filtered_signal
+            valleys, _ = find_peaks(inverted_signal, prominence=signal_std * 0.3, distance=len(filtered_signal) // 30)
+            
+            if len(valleys) > 1:
+                valley_x = axis_values[valleys]
+                valley_z = filtered_signal[valleys]
+                baseline_coefficients = np.polyfit(valley_x, valley_z, 1)
+            else:
+                baseline_coefficients = np.polyfit(axis_values, filtered_signal, 1)
+            
+            baseline_regression = np.poly1d(baseline_coefficients)
+            
+            peak_base_points = []
+            for peak_idx in peaks:
+                peak_x = axis_values[peak_idx]
+                peak_z = filtered_signal[peak_idx]
+                baseline_z = baseline_regression(peak_x)
+                
+                height_above_baseline = peak_z - baseline_z
+                threshold_height = baseline_z + height_above_baseline * 0.25
+                
+                left_base_x = axis_values[peak_idx]
+                for j in range(peak_idx - 1, max(0, peak_idx - 80), -1):
+                    if filtered_signal[j] <= threshold_height:
+                        if j + 1 < len(filtered_signal):
+                            y1, y2 = filtered_signal[j], filtered_signal[j + 1]
+                            x1, x2 = axis_values[j], axis_values[j + 1]
+                            if abs(y2 - y1) > 1e-10:
+                                t = (threshold_height - y1) / (y2 - y1)
+                                left_base_x = x1 + t * (x2 - x1)
+                        break
+                
+                right_base_x = axis_values[peak_idx]
+                for j in range(peak_idx + 1, min(len(filtered_signal), peak_idx + 80)):
+                    if filtered_signal[j] <= threshold_height:
+                        if j > 0:
+                            y1, y2 = filtered_signal[j - 1], filtered_signal[j]
+                            x1, x2 = axis_values[j - 1], axis_values[j]
+                            if abs(y2 - y1) > 1e-10:
+                                t = (threshold_height - y1) / (y2 - y1)
+                                right_base_x = x1 + t * (x2 - x1)
+                        break
+                
+                peak_base_points.append({'right_base_x': right_base_x, 'left_base_x': left_base_x})
+            
+            distances = []
+            for i in range(len(peak_base_points) - 1):
+                current_peak = peak_base_points[i]
+                next_peak = peak_base_points[i + 1]
+                distance = abs(next_peak['left_base_x'] - current_peak['right_base_x'])
+                distances.append(distance)
+            
+            return distances
+        except:
+            return []
 
-                # Store in all_peak_results
-                self.all_peak_results.append(
-                    {"level": selected_level, "height": height}
-                )
+    def _calculate_widths_for_level(self, level_text, mode, a, b):
+        try:
+            axis_values, original_signal, _ = self._generate_signal_data(mode, a, b)
+            filtered_signal = gaussian_filter1d(original_signal, sigma=1.5)
+            filtered_signal, axis_values = self.detect_edge_artifacts(filtered_signal, axis_values)
+            peaks = self._detect_peaks_in_signal(filtered_signal, axis_values)
+            
+            widths = []
+            for peak_idx in peaks:
+                peak_height = filtered_signal[peak_idx]
+                width_threshold = peak_height * 0.987
+                
+                left_position = axis_values[0]
+                right_position = axis_values[-1]
+                
+                for j in range(peak_idx, 0, -1):
+                    if filtered_signal[j] < width_threshold:
+                        if j + 1 < len(filtered_signal):
+                            y1, y2 = filtered_signal[j], filtered_signal[j + 1]
+                            x1, x2 = axis_values[j], axis_values[j + 1]
+                            if abs(y2 - y1) > 1e-10:
+                                t = (width_threshold - y1) / (y2 - y1)
+                                left_position = x1 + t * (x2 - x1)
+                        break
+                
+                for j in range(peak_idx, len(filtered_signal) - 1):
+                    if filtered_signal[j] < width_threshold:
+                        if j > 0:
+                            y1, y2 = filtered_signal[j - 1], filtered_signal[j]
+                            x1, x2 = axis_values[j - 1], axis_values[j]
+                            if abs(y2 - y1) > 1e-10:
+                                t = (width_threshold - y1) / (y2 - y1)
+                                right_position = x1 + t * (x2 - x1)
+                        break
+                
+                width = abs(right_position - left_position)
+                if 1.0 <= width <= 100.0:
+                    widths.append(width)
+            
+            return widths
+        except:
+            return []
 
-            self.progress_bar.setValue(90)
+    def _calculate_angles_for_level(self, level_text, mode, a, b):
+        try:
+            axis_values, original_signal, _ = self._generate_signal_data(mode, a, b)
+            filtered_signal = gaussian_filter1d(original_signal, sigma=1.5)
+            filtered_signal, axis_values = self.detect_edge_artifacts(filtered_signal, axis_values)
+            candidate_peaks = self._detect_peaks_in_signal(filtered_signal, axis_values)
+            
+            signal_std = np.std(filtered_signal)
+            inverted_signal = -filtered_signal
+            valleys, _ = find_peaks(inverted_signal, prominence=signal_std * 0.1, distance=len(filtered_signal) // 40)
+            
+            if len(valleys) < 3:
+                sorted_indices = np.argsort(filtered_signal)
+                num_baseline_points = max(5, int(len(filtered_signal) * 0.3))
+                valleys = sorted_indices[:num_baseline_points]
+            
+            valley_x = axis_values[valleys]
+            valley_z = filtered_signal[valleys]
+            
+            from sklearn.linear_model import RANSACRegressor, LinearRegression
+            try:
+                ransac = RANSACRegressor(random_state=42, residual_threshold=signal_std*0.5)
+                ransac.fit(valley_x.reshape(-1, 1), valley_z)
+                baseline_slope = ransac.estimator_.coef_[0]
+                baseline_intercept = ransac.estimator_.intercept_
+            except:
+                coefficients = np.polyfit(valley_x, valley_z, 1)
+                baseline_slope = coefficients[0]
+                baseline_intercept = coefficients[1]
+            
+            angles = []
+            for peak_idx in candidate_peaks:
+                peak_pos = axis_values[peak_idx]
+                peak_height = filtered_signal[peak_idx]
+                baseline_at_peak = baseline_slope * peak_pos + baseline_intercept
+                peak_prominence = peak_height - baseline_at_peak
+                
+                if peak_prominence < signal_std * 0.1:
+                    continue
+                
+                left_boundary, right_boundary = self.find_peak_boundaries(filtered_signal, peak_idx, baseline_at_peak, peak_prominence)
+                
+                left_slope_points = self.find_left_slope_points(filtered_signal, axis_values, peak_idx, left_boundary, baseline_at_peak, peak_prominence)
+                
+                if len(left_slope_points) >= 2:
+                    left_x = axis_values[left_slope_points]
+                    left_y = filtered_signal[left_slope_points]
+                    
+                    regressor = LinearRegression()
+                    regressor.fit(left_x.reshape(-1, 1), left_y)
+                    left_slope = regressor.coef_[0]
+                    
+                    if left_slope > 0.01:
+                        interior_angle_degrees = np.degrees(np.arctan(1.0 / abs(left_slope)))
+                        if 30.0 <= interior_angle_degrees <= 75.0:
+                            angles.append(interior_angle_degrees)
+                
+                right_slope_points = self.find_right_slope_points(filtered_signal, axis_values, peak_idx, right_boundary, baseline_at_peak, peak_prominence)
+                
+                if len(right_slope_points) >= 2:
+                    right_x = axis_values[right_slope_points]
+                    right_y = filtered_signal[right_slope_points]
+                    
+                    regressor = LinearRegression()
+                    regressor.fit(right_x.reshape(-1, 1), right_y)
+                    right_slope = regressor.coef_[0]
+                    
+                    if right_slope < -0.01:
+                        interior_angle_degrees = np.degrees(np.arctan(1.0 / abs(right_slope)))
+                        if 30.0 <= interior_angle_degrees <= 75.0:
+                            angles.append(interior_angle_degrees)
+            
+            return angles
+        except:
+            return []
 
-            # Plot results
+    def calculate_heights(self):
+        self.reset_viz_label_on_other_actions()
+        selected_level = self.level_combo.currentText()
+
+        if not selected_level or not hasattr(self, "points") or self.points is None or len(self.points) == 0:
+            self.statusBar().showMessage("Aucun niveau sélectionné. Veuillez d'abord détecter les niveaux.")
+            return
+
+        try:
+            self._update_progress(0)
+            mode, a, b = self._parse_level_text(selected_level)
+            self._update_progress(20)
+            
+            peak_heights = self._calculate_heights_for_level(selected_level, mode, a, b)
+            self.stored_heights[selected_level] = peak_heights
+            
+            if not peak_heights:
+                self.statusBar().showMessage("Aucun pic valide détecté")
+                self._update_progress(100)
+                QTimer.singleShot(1000, lambda: self._update_progress(0))
+                return
+
+            self._update_progress(50)
+            
+            axis_values, original_signal, axis_label = self._generate_signal_data(mode, a, b)
+            filtered_signal = gaussian_filter1d(original_signal, sigma=1.5)
+            filtered_signal, axis_values = self.detect_edge_artifacts(filtered_signal, axis_values)
+            peaks = self._detect_peaks_in_signal(filtered_signal, axis_values)
+            
+            signal_std = np.std(filtered_signal)
+            inverted_signal = -filtered_signal
+            valleys, _ = find_peaks(inverted_signal, prominence=signal_std * 0.2, distance=len(filtered_signal) // 25)
+            
+            if len(valleys) < 3:
+                sorted_indices = np.argsort(filtered_signal)
+                num_baseline_points = max(3, int(len(filtered_signal) * 0.25))
+                valleys = sorted_indices[:num_baseline_points]
+            
+            valley_x = axis_values[valleys]
+            valley_z = filtered_signal[valleys]
+            
+            from sklearn.linear_model import RANSACRegressor
+            try:
+                ransac = RANSACRegressor(random_state=42, residual_threshold=signal_std)
+                ransac.fit(valley_x.reshape(-1, 1), valley_z)
+                regression_line = lambda x: ransac.predict(x.reshape(-1, 1))
+            except:
+                coefficients = np.polyfit(valley_x, valley_z, 1)
+                regression_line = np.poly1d(coefficients)
+            
+            self._update_progress(80)
+
             self.figure.clear()
             ax = self.figure.add_subplot(111)
+            ax.set_facecolor('white')
+            self.figure.patch.set_facecolor('white')
 
-            ax.plot(
-                axis_values,
-                filtered_signal,
-                "r-",
-                linewidth=1.5,
-                label="Filtered Signal",
-            )
-            ax.scatter(
-                axis_values[peaks],
-                filtered_signal[peaks],
-                color="blue",
-                s=50,
-                label="Detected Peaks",
-            )
-            ax.plot(
-                axis_values,
-                regression_line(axis_values),
-                "g--",
-                linewidth=2,
-                label="Regression Line (Minima 80%)",
-            )
+            for spine in ax.spines.values():
+                spine.set_visible(False)
 
-            # Add peak height annotations
+            ax.plot(axis_values, filtered_signal, "r-", linewidth=2.0, alpha=0.9, label=f"Signal filtré (σ=1.5)")
+            ax.scatter(axis_values[peaks], filtered_signal[peaks], color="blue", s=50, label="Pics détectés", zorder=5)
+
+            baseline_values = [regression_line(np.array([x]))[0] if hasattr(regression_line(np.array([x])), '__len__') else regression_line(x) for x in axis_values]
+            ax.plot(axis_values, baseline_values, "g--", linewidth=2, label="Ligne de régression")
+
             for peak, height in zip(peaks, peak_heights):
                 ax.annotate(
                     f"{height:.2f}μm",
@@ -3036,175 +2197,73 @@ class UnifiedInterface(QMainWindow):
                     ha="center",
                     fontsize=9,
                     color="blue",
+                    weight="bold"
                 )
 
-            ax.set_title(
-                f"Peak Heights for {selected_level}", fontsize=14, fontweight="bold"
-            )
-            ax.set_xlabel("X (mm)" if mode == "Y" else "Y (mm)", fontsize=12)
-            ax.set_ylabel("Z (mm)", fontsize=12)
+            ax.grid(True, linestyle="--", alpha=0.3)
+
+            if len(axis_values) > 1:
+                z_range = filtered_signal.max() - filtered_signal.min()
+                if z_range > 0:
+                    ax.set_ylim(filtered_signal.min() - z_range*0.1, filtered_signal.max() + z_range*0.15)
+
+            ax.tick_params(axis='both', which='major', labelsize=11, colors='black')
+            ax.set_xlabel(axis_label, fontsize=12, fontweight='bold', color='black')
+            ax.set_ylabel("Z (µm)", fontsize=12, fontweight='bold', color='black')
+
+            if mode == "Y":
+                title = f"Hauteurs des pics pour Y = {a:.2f}X + {b:.2f}"
+            elif mode == "X":
+                title = f"Hauteurs des pics pour X = {a:.2f}Y + {b:.2f}"
+            
+            ax.set_title(title, fontsize=14, fontweight='bold', color="red")
             ax.legend()
-            ax.grid(True, linestyle="--", alpha=0.5)
-
-            # Add summary statistics
-            if peak_heights:
-                height_stats = f"Peak Height Statistics:\n"
-                height_stats += f"Mean: {np.mean(peak_heights):.2f} μm\n"
-                height_stats += f"Max: {np.max(peak_heights):.2f} μm\n"
-                height_stats += f"Min: {np.min(peak_heights):.2f} μm\n"
-                height_stats += f"Std Dev: {np.std(peak_heights):.2f} μm\n"
-                height_stats += f"Count: {len(peak_heights)}"
-
-                ax.text(
-                    0.02,
-                    0.02,
-                    height_stats,
-                    transform=ax.transAxes,
-                    fontsize=9,
-                    bbox=dict(facecolor="white", alpha=0.7, boxstyle="round,pad=0.5"),
-                )
-
-            self.figure.tight_layout()
+            self.figure.tight_layout(pad=1.0)
             self.canvas.draw()
-            self.progress_bar.setValue(100)
-            self.progress_bar.setValue(100)
-            QApplication.processEvents()
-            # Reset progress bar format after a short delay
-            QTimer.singleShot(1000, lambda: self.progress_bar.setFormat("%p%"))
-            QTimer.singleShot(1500, lambda: self.progress_bar.setValue(0))
+            
+            self._update_progress(100)
+            QTimer.singleShot(1000, lambda: self._update_progress(0))
 
-            self.statusBar().showMessage(
-                f"Calculated {len(peak_heights)} peak heights. Mean height: {np.mean(peak_heights):.2f} μm"
-            )
+            self.statusBar().showMessage(f"{len(peak_heights)} pics détectés. Hauteur moyenne : {np.mean(peak_heights):.2f} μm")
 
         except Exception as e:
-            self.statusBar().showMessage(f"Error calculating peak heights: {str(e)}")
-            if "progress" in locals():
-                self.progress_bar.setValue(100)
-                QApplication.processEvents()
-                # Reset progress bar format after a short delay
-                QTimer.singleShot(1000, lambda: self.progress_bar.setFormat("%p%"))
-                QTimer.singleShot(1500, lambda: self.progress_bar.setValue(0))
+            self.statusBar().showMessage(f"Erreur : {str(e)}")
+            self._update_progress(100)
+            QTimer.singleShot(1000, lambda: self._update_progress(0))
+            import traceback
+            traceback.print_exc()
 
-    def view_profile_2(self):
-        """Calculate distances between peaks with enhanced visualization"""
+    def calculate_distances(self):
+        self.reset_viz_label_on_other_actions()
         selected_level = self.level_combo.currentText()
-        if not selected_level or not self.points:
+        
+        if not selected_level or not hasattr(self, "points") or self.points is None or len(self.points) == 0:
             self.statusBar().showMessage(
-                "No level selected. Please detect levels first."
+                "Aucun niveau sélectionné. Veuillez d'abord détecter les niveaux."
             )
             return
 
         try:
-            # Parse level parameters
-            parts = selected_level.split(":")
-            level_params = parts[1].strip().split(", ")
-            a = float(level_params[0].replace("A=", ""))
-            b = float(level_params[1].replace("B=", ""))
+            mode, a, b = self._parse_level_text(selected_level)
+            
+            axis_values, original_signal, axis_label = self._generate_signal_data(mode, a, b)
 
-            # Determine mode
-            if "Line in Y" in selected_level:
-                mode = "Y"
-            elif "Line in X" in selected_level:
-                mode = "X"
-            else:
+            if len(axis_values) == 0:
+                self.statusBar().showMessage("Aucune donnée trouvée")
+                return
+            
+            filtered_signal = gaussian_filter1d(original_signal, sigma=1.5)
+            filtered_signal, axis_values = self.detect_edge_artifacts(filtered_signal, axis_values)
+            peaks = self._detect_peaks_in_signal(filtered_signal, axis_values)
+
+            if len(peaks) < 2:
+                self.statusBar().showMessage("Pas assez de pics trouvés pour calculer les distances")
                 return
 
-            # Get sigma based on resolution category
-            sigma_map = {
-                "*2.5": 0.8,
-                "*5": 2,
-                "*10": 3,
-                "*15": 4,
-                "*25": 5,
-                "*50": 8,
-                "*75": 9,
-                "*100": 10,
-            }
-            sigma = sigma_map.get(self.category_x, 0.8)
-
-            # Get filtered signal
-            from scipy.signal import find_peaks
-
-            x, y, z = self.points[:, 0], self.points[:, 1], self.points[:, 2]
-
-            # Calculate distances
-            tolerance = 0.01
-            if mode == "X":
-                distances = np.abs(x - (a * y + b))
-            elif mode == "Y":
-                distances = np.abs(y - (a * x + b))
-
-            mask = distances <= tolerance
-            x_filtered, y_filtered, z_filtered = x[mask], y[mask], z[mask]
-
-            if len(x_filtered) == 0:
-                self.statusBar().showMessage("No points found for selected level")
-                return
-
-            # Extract unique values and max Z
-            if mode == "X":
-                unique_y = np.unique(y_filtered)
-                max_z = np.array(
-                    [z_filtered[y_filtered == val].max() for val in unique_y]
-                )
-                axis_values = unique_y
-            elif mode == "Y":
-                unique_x = np.unique(x_filtered)
-                max_z = np.array(
-                    [z_filtered[x_filtered == val].max() for val in unique_x]
-                )
-                axis_values = unique_x
-
-            # Correct outliers and apply filter
-            def correct_outliers(signal, threshold=1.5):
-                q1, q3 = np.percentile(signal, [25, 75])
-                iqr = q3 - q1
-                lower = q1 - threshold * iqr
-                upper = q3 + threshold * iqr
-
-                corrected = signal.copy()
-                outliers = (signal < lower) | (signal > upper)
-                corrected[outliers] = np.nan
-
-                # Handle all NaN case
-                if np.all(np.isnan(corrected)):
-                    return signal
-
-                # Interpolate NaN values
-                valid = ~np.isnan(corrected)
-                indices = np.arange(len(corrected))
-                corrected = np.interp(indices, indices[valid], corrected[valid])
-                return corrected
-
-            corrected_signal = correct_outliers(max_z)
-            filtered_signal = gaussian_filter(corrected_signal, sigma=sigma)
-
-            # Detect peaks with adaptive parameters
-            # First try with standard parameters
-            peaks, peak_properties = find_peaks(
-                filtered_signal, prominence=0.01, height=0.199, distance=3
-            )
-
-            # If too few peaks found, try with more lenient parameters
-            if len(peaks) < 3:
-                # Calculate adaptive prominence and height thresholds
-                signal_range = np.max(filtered_signal) - np.min(filtered_signal)
-                prominence_threshold = max(0.005, signal_range * 0.03)
-                height_threshold = np.percentile(filtered_signal, 60)
-
-                peaks, peak_properties = find_peaks(
-                    filtered_signal,
-                    prominence=prominence_threshold,
-                    height=height_threshold,
-                    distance=3,
-                )
-
-            # Detect valleys (for baseline)
+            signal_std = np.std(filtered_signal)
             inverted_signal = -filtered_signal
-            valleys, _ = find_peaks(inverted_signal, prominence=0.01, distance=5)
+            valleys, _ = find_peaks(inverted_signal, prominence=signal_std * 0.3, distance=len(filtered_signal) // 30)
 
-            # Calculate baseline regression
             if len(valleys) > 1:
                 valley_x = axis_values[valleys]
                 valley_z = filtered_signal[valleys]
@@ -3214,1203 +2273,1767 @@ class UnifiedInterface(QMainWindow):
 
             baseline_regression = np.poly1d(baseline_coefficients)
 
-            # Find peak endpoints
-            peak_end_points = []
-            tolerance = 1e-6
+            peak_base_points = []
+            
+            for i, peak_idx in enumerate(peaks):
+                peak_x = axis_values[peak_idx]
+                peak_z = filtered_signal[peak_idx]
+                baseline_z = baseline_regression(peak_x)
+                
+                height_above_baseline = peak_z - baseline_z
 
-            for peak_index in peaks:
-                peak_pos = axis_values[peak_index]
-                peak_height = filtered_signal[peak_index]
-                peak_prominence = peak_properties["prominences"][
-                    np.where(peaks == peak_index)[0][0]
-                ]
+                threshold_height = baseline_z + height_above_baseline * 0.25  
 
-                # Scan for left base point
-                left_index = peak_index
-                while left_index > 0:
-                    current_baseline = baseline_regression(axis_values[left_index])
-                    current_signal = filtered_signal[left_index]
-
-                    drop_condition = (
-                        (current_signal <= current_baseline + tolerance)
-                        or (peak_height - current_signal > peak_prominence * 0.9)
-                        or (peak_index - left_index > len(filtered_signal) // 4)
-                    )
-
-                    if drop_condition:
+                left_base_x = axis_values[peak_idx]
+                left_base_z = threshold_height
+                for j in range(peak_idx - 1, max(0, peak_idx - 80), -1):
+                    if filtered_signal[j] <= threshold_height:
+                        if j + 1 < len(filtered_signal):
+                            y1, y2 = filtered_signal[j], filtered_signal[j + 1]
+                            x1, x2 = axis_values[j], axis_values[j + 1]
+                            if abs(y2 - y1) > 1e-10:
+                                t = (threshold_height - y1) / (y2 - y1)
+                                left_base_x = x1 + t * (x2 - x1)
+                                left_base_z = threshold_height
+                            else:
+                                left_base_x = x1
+                                left_base_z = y1
+                        else:
+                            left_base_x = axis_values[j]
+                            left_base_z = filtered_signal[j]
                         break
 
-                    left_index -= 1
-
-                # Scan for right base point
-                right_index = peak_index
-                while right_index < len(filtered_signal) - 1:
-                    current_baseline = baseline_regression(axis_values[right_index])
-                    current_signal = filtered_signal[right_index]
-
-                    drop_condition = (
-                        (current_signal <= current_baseline + tolerance)
-                        or (peak_height - current_signal > peak_prominence * 0.9)
-                        or (right_index - peak_index > len(filtered_signal) // 4)
-                    )
-
-                    if drop_condition:
+                right_base_x = axis_values[peak_idx]
+                right_base_z = threshold_height
+                for j in range(peak_idx + 1, min(len(filtered_signal), peak_idx + 80)):
+                    if filtered_signal[j] <= threshold_height:
+                        if j > 0:
+                            y1, y2 = filtered_signal[j - 1], filtered_signal[j]
+                            x1, x2 = axis_values[j - 1], axis_values[j]
+                            if abs(y2 - y1) > 1e-10:
+                                t = (threshold_height - y1) / (y2 - y1)
+                                right_base_x = x1 + t * (x2 - x1)
+                                right_base_z = threshold_height
+                            else:
+                                right_base_x = x1
+                                right_base_z = y1
+                        else:
+                            right_base_x = axis_values[j]
+                            right_base_z = filtered_signal[j]
                         break
 
-                    right_index += 1
+                peak_base_points.append({
+                    'peak_idx': peak_idx,
+                    'peak_x': peak_x,
+                    'peak_z': peak_z,
+                    'left_base_x': left_base_x,   
+                    'right_base_x': right_base_x,  
+                    'left_base_z': left_base_z,
+                    'right_base_z': right_base_z,
+                    'threshold_height': threshold_height
+                })
 
-                # Ensure base points are distinct
-                if left_index == right_index:
-                    if left_index > 0:
-                        left_index -= 1
-                    elif right_index < len(axis_values) - 1:
-                        right_index += 1
-
-                # Calculate base point details
-                left_point = axis_values[left_index]
-                right_point = axis_values[right_index]
-                left_regression_value = baseline_regression(left_point)
-                right_regression_value = baseline_regression(right_point)
-
-                peak_end_points.append(
-                    {
-                        "left_point": left_point,
-                        "right_point": right_point,
-                        "peak_pos": peak_pos,
-                        "peak_height": peak_height,
-                        "left_regression_value": left_regression_value,
-                        "right_regression_value": right_regression_value,
-                        "width": abs(right_point - left_point),
-                        "prominence": peak_prominence,
-                        "left_index": left_index,
-                        "right_index": right_index,
-                    }
-                )
-
-            # Calculate distances between peaks
             distances = []
-            for i in range(len(peak_end_points) - 1):
-                current_peak = peak_end_points[i]
-                next_peak = peak_end_points[i + 1]
+            for i in range(len(peak_base_points) - 1):
+                current_peak = peak_base_points[i]
+                next_peak = peak_base_points[i + 1]
 
-                x1 = current_peak["right_point"]
-                x2 = next_peak["left_point"]
-                y1 = current_peak["right_regression_value"]
-                y2 = next_peak["left_regression_value"]
+                distance = abs(next_peak['left_base_x'] - current_peak['right_base_x'])
+                
+                distances.append({
+                    "peak_pair": (i, i + 1),
+                    "distance": distance,
+                    "start_point": current_peak['right_base_x'],
+                    "end_point": next_peak['left_base_x'],
+                    "start_z": current_peak['right_base_z'],
+                    "end_z": next_peak['left_base_z']
+                })
 
-                # Calculate Euclidean distance in micrometers
-                distance = np.sqrt((x2 - x1) ** 2 + (y2 - y1) ** 2) * 1000
-
-                distances.append(
-                    {
-                        "peak_pair": (i, i + 1),
-                        "distance": distance,
-                        "start_point": (x1, y1),
-                        "end_point": (x2, y2),
-                    }
-                )
-
-            # Store distances
             self.detected_distances = distances
 
-            # Plot results
+            distance_values = [d['distance'] for d in distances]
+            selected_level = self.level_combo.currentText()
+            self.stored_distances[selected_level] = distance_values
+
             self.figure.clear()
             ax = self.figure.add_subplot(111)
 
-            # Plot the filtered signal
-            ax.plot(
-                axis_values,
-                filtered_signal,
-                "r-",
-                linewidth=1.5,
-                label="Filtered Signal",
-            )
+            ax.set_facecolor('white')
+            self.figure.patch.set_facecolor('white')
 
-            # Plot the baseline regression line
+            for spine in ax.spines.values():
+                spine.set_visible(False)
+
+            ax.plot(axis_values, filtered_signal, color='red', linewidth=2.0, alpha=0.9, label=f"Signal filtré (σ=1.5)")
+
             ax.plot(
                 axis_values,
                 baseline_regression(axis_values),
                 "g--",
                 linewidth=2,
-                label="Linear Regression",
+                label="Régression linéaire",
             )
 
-            # Mark the peak end points
-            for point in peak_end_points:
-                ax.scatter(
-                    [point["left_point"], point["right_point"]],
-                    [point["left_regression_value"], point["right_regression_value"]],
-                    color="red",
-                    marker="o",
-                    s=40,
-                )
-
-            # Mark the peaks
             ax.scatter(
                 axis_values[peaks],
                 filtered_signal[peaks],
-                color="green",
-                s=60,
-                label="Peaks",
+                color="blue",
+                s=80,
+                label="Pics",
+                zorder=5
             )
 
-            # Plot distances between peaks
-            for dist_info in distances:
-                start_x, start_y = dist_info["start_point"]
-                end_x, end_y = dist_info["end_point"]
+            for peak_info in peak_base_points:
+                ax.scatter(peak_info['left_base_x'], peak_info['left_base_z'], 
+                        color='red', s=60, zorder=4, marker='s', edgecolor='black', linewidth=1)
+                ax.scatter(peak_info['right_base_x'], peak_info['right_base_z'], 
+                        color='red', s=60, zorder=4, marker='s', edgecolor='black', linewidth=1)
 
-                # Plot the distance line
-                ax.plot([start_x, end_x], [start_y, end_y], "k--", alpha=0.5)
+            for i, dist_info in enumerate(distances):
+                start_x = dist_info["start_point"]
+                end_x = dist_info["end_point"]
 
-                # Add distance label
-                mid_x = (start_x + end_x) / 2
-                mid_y = (start_y + end_y) / 2
-                ax.annotate(
-                    f'{dist_info["distance"]:.2f}µm',
-                    (mid_x, mid_y),
-                    xytext=(0, 10),
-                    textcoords="offset points",
-                    ha="center",
-                    fontsize=9,
-                    color="blue",
-                    bbox=dict(facecolor="white", alpha=0.7, pad=2),
-                )
+                precise_distance = abs(end_x - start_x)
 
-            # Set labels and title
-            ax.set_xlabel("Y (mm)" if mode == "X" else "X (mm)", fontsize=12)
-            ax.set_ylabel("Z (mm)", fontsize=12)
-            ax.set_title(
-                f"Distance measurement for {selected_level}",
-                fontsize=14,
-                fontweight="bold",
-            )
+                if precise_distance > 0.1:
+                    mid_x = (start_x + end_x) / 2.0
+                    regression_y = baseline_regression(mid_x)
 
-            # Ensure proper x-axis scaling
-            ax.set_xlim(axis_values.min(), axis_values.max())
+                    label_y = regression_y - (filtered_signal.max() - filtered_signal.min()) * 0.05
+
+                    ax.text(
+                        mid_x, label_y,
+                        f'{precise_distance:.2f}μm',
+                        ha="center",
+                        va="top",
+                        fontsize=8,
+                        color="blue",
+                        fontweight="normal"
+                    )
+
+            ax.grid(True, linestyle='-', alpha=0.15, color='lightgray')
+
+            if len(axis_values) > 1:
+                axis_range = axis_values.max() - axis_values.min()
+                ax.set_xlim(axis_values.min() - axis_range*0.02, 
+                        axis_values.max() + axis_range*0.02)
+
+            if len(axis_values) > 1:
+                z_range = filtered_signal.max() - filtered_signal.min()
+                
+                if z_range > 0:
+                    ax.set_ylim(filtered_signal.min() - z_range*0.1, 
+                            filtered_signal.max() + z_range*0.15)
+
+            ax.tick_params(axis='both', which='major', labelsize=11, colors='black')
+
+            ax.set_xlabel(axis_label, fontsize=12, fontweight='bold', color='black')
+            ax.set_ylabel("Z (µm)", fontsize=12, fontweight='bold', color='black')
+
+            if mode == "Y":
+                equation_title = f"Calcul de la distance pour Y = {a:.2f}X + {b:.2f}"
+            else:
+                equation_title = f"Calcul de la distance pour X = {a:.2f}Y + {b:.2f}"
+            
+            ax.set_title(equation_title, fontsize=14, fontweight='bold', color='red')
 
             ax.legend()
-            ax.grid(True, linestyle="--", alpha=0.5)
 
-            # Add distance statistics if available
-            if distances:
-                dist_values = [d["distance"] for d in distances]
-
-                stats_text = f"Distance Statistics:\n"
-                stats_text += f"Mean: {np.mean(dist_values):.2f} μm\n"
-                stats_text += f"Min: {np.min(dist_values):.2f} μm\n"
-                stats_text += f"Max: {np.max(dist_values):.2f} μm\n"
-                stats_text += f"Count: {len(dist_values)}"
-
-                ax.text(
-                    0.02,
-                    0.02,
-                    stats_text,
-                    transform=ax.transAxes,
-                    fontsize=9,
-                    bbox=dict(facecolor="white", alpha=0.7, boxstyle="round,pad=0.5"),
-                )
-
-            self.figure.tight_layout()
             self.canvas.draw()
 
             self.statusBar().showMessage(
-                f"Calculated {len(distances)} distances. Mean distance: {np.mean([d['distance'] for d in distances]):.2f} μm"
+                f"Calculé {len(distances)} distances entre pics. Distance moyenne : {np.mean([d['distance'] for d in distances]):.3f} μm"
                 if distances
-                else "No distances calculated."
+                else "Aucune distance calculée."
             )
 
         except Exception as e:
-            self.statusBar().showMessage(f"Error calculating distances: {str(e)}")
+            self.statusBar().showMessage(f"Erreur : {str(e)}")
+            import traceback
+            traceback.print_exc()
 
-    def show_derivative(self):
-        """Calculate widths of plots with improved accuracy"""
+    def find_right_base(self, signal, gradient, peak_idx, baseline_z, height_above_baseline):
+        try:
+            search_start = peak_idx
+            search_end = min(len(signal) - 1, peak_idx + 50)
+
+            gradient_threshold = np.std(gradient) * 0.3
+            
+            for i in range(peak_idx + 1, search_end):
+                if abs(gradient[i]) < gradient_threshold and signal[i] < baseline_z + height_above_baseline * 0.3:
+                    return i
+
+            height_threshold = baseline_z + height_above_baseline * 0.2
+            
+            for i in range(peak_idx + 1, search_end):
+                if signal[i] <= height_threshold:
+                    return i
+
+            return min(search_end, peak_idx + 20)
+            
+        except Exception as e:
+            print(f"Erreur : {e}")
+            return min(len(signal) - 1, peak_idx + 20)
+            
+    def calculate_widths(self):
+        self.reset_viz_label_on_other_actions()
         selected_level = self.level_combo.currentText()
-        if not selected_level or not self.points:
+        
+        if not selected_level or not hasattr(self, "points") or self.points is None or len(self.points) == 0:
             self.statusBar().showMessage(
-                "No level selected. Please detect levels first."
+                "Aucun niveau sélectionné. Veuillez d'abord détecter les niveaux."
             )
             return
 
         try:
-            # Create progress indicator
-            self.progress_bar.setValue(0)
-            self.progress_bar.setFormat("Calculating Widths: %p%")
-            QApplication.processEvents()
+            self._update_progress(0, "Calcul des largeurs: %p%")
+            mode, a, b = self._parse_level_text(selected_level)
+            self._update_progress(20)
 
-            # Parse level parameters
-            parts = selected_level.split(":")
-            level_params = parts[1].strip().split(", ")
-            a = float(level_params[0].replace("A=", ""))
-            b = float(level_params[1].replace("B=", ""))
-
-            # Determine mode
-            if "Line in Y" in selected_level:
-                mode = "Y"
-            elif "Line in X" in selected_level:
-                mode = "X"
-            else:
-                self.progress_bar.setValue(100)
-                QApplication.processEvents()
-                # Reset progress bar format after a short delay
-                QTimer.singleShot(1000, lambda: self.progress_bar.setFormat("%p%"))
-                QTimer.singleShot(1500, lambda: self.progress_bar.setValue(0))
+            widths = self._calculate_widths_for_level(selected_level, mode, a, b)
+            self.stored_widths[selected_level] = widths
+            
+            if not widths:
+                self.statusBar().showMessage("Aucun pic trouvé pour calculer la largeur")
+                self._update_progress(100)
+                QTimer.singleShot(1000, lambda: self._update_progress(0))
                 return
 
-            self.progress_bar.setValue(10)
+            self._update_progress(50)
 
-            # Get sigma based on resolution category
-            sigma_map = {
-                "*2.5": 0.8,
-                "*5": 2,
-                "*10": 3,
-                "*15": 4,
-                "*25": 5,
-                "*50": 8,
-                "*75": 9,
-                "*100": 10,
-            }
-            sigma = sigma_map.get(self.category_x, 0.8)
+            axis_values, original_signal, axis_label = self._generate_signal_data(mode, a, b)
+            filtered_signal = gaussian_filter1d(original_signal, sigma=1.5)
+            filtered_signal, axis_values = self.detect_edge_artifacts(filtered_signal, axis_values)
+            peaks = self._detect_peaks_in_signal(filtered_signal, axis_values)
 
-            # Get filtered signal
-            from scipy.signal import find_peaks
-            from sklearn.cluster import DBSCAN
-
-            x, y, z = self.points[:, 0], self.points[:, 1], self.points[:, 2]
-
-            # Calculate distances
-            tolerance = 0.01
-            if mode == "X":
-                distances = np.abs(x - (a * y + b))
-            elif mode == "Y":
-                distances = np.abs(y - (a * x + b))
-
-            mask = distances <= tolerance
-            x_filtered, y_filtered, z_filtered = x[mask], y[mask], z[mask]
-
-            if len(x_filtered) == 0:
-                self.statusBar().showMessage("No points found for selected level")
-                self.progress_bar.setValue(100)
-                QApplication.processEvents()
-                # Reset progress bar format after a short delay
-                QTimer.singleShot(1000, lambda: self.progress_bar.setFormat("%p%"))
-                QTimer.singleShot(1500, lambda: self.progress_bar.setValue(0))
-                return
-
-            self.progress_bar.setValue(20)
-
-            # Extract unique values and max Z
-            if mode == "X":
-                unique_y = np.unique(y_filtered)
-                max_z = np.array(
-                    [z_filtered[y_filtered == val].max() for val in unique_y]
-                )
-                axis_values = unique_y
-            elif mode == "Y":
-                unique_x = np.unique(x_filtered)
-                max_z = np.array(
-                    [z_filtered[x_filtered == val].max() for val in unique_x]
-                )
-                axis_values = unique_x
-
-            self.progress_bar.setValue(30)
-
-            # Correct outliers and apply filter
-            def correct_outliers(signal, threshold=1.5):
-                q1, q3 = np.percentile(signal, [25, 75])
-                iqr = q3 - q1
-                lower = q1 - threshold * iqr
-                upper = q3 + threshold * iqr
-
-                corrected = signal.copy()
-                outliers = (signal < lower) | (signal > upper)
-                corrected[outliers] = np.nan
-
-                # Handle all NaN case
-                if np.all(np.isnan(corrected)):
-                    return signal
-
-                # Interpolate NaN values
-                valid = ~np.isnan(corrected)
-                indices = np.arange(len(corrected))
-                corrected = np.interp(indices, indices[valid], corrected[valid])
-                return corrected
-
-            corrected_signal = correct_outliers(max_z)
-            filtered_signal = gaussian_filter(corrected_signal, sigma=sigma)
-
-            self.progress_bar.setValue(40)
-
-            # Find zmin and zmax values
-            z_min = np.min(filtered_signal)
-            z_max = np.max(filtered_signal)
-
-            # Define threshold range
-            threshold_min = z_min
-            threshold_max = z_min + 0.002
-
-            # Find start point in the threshold range
-            level_start_idx = np.argmax(
-                (filtered_signal >= threshold_min) & (filtered_signal <= threshold_max)
-            )
-
-            self.progress_bar.setValue(50)
-
-            # Detect periodicity using FFT
-            N = len(filtered_signal)
-            T = axis_values[1] - axis_values[0] if len(axis_values) > 1 else 1.0
-            yf = fft(filtered_signal)
-            freqs = fftfreq(N, d=T)
-            positive_freqs = freqs[freqs > 0]
-
-            if len(positive_freqs) == 0:
-                self.statusBar().showMessage("No positive frequencies found")
-                self.progress_bar.setValue(100)
-                QApplication.processEvents()
-                # Reset progress bar format after a short delay
-                QTimer.singleShot(1000, lambda: self.progress_bar.setFormat("%p%"))
-                QTimer.singleShot(1500, lambda: self.progress_bar.setValue(0))
-                return
-
-            dominant_freq = positive_freqs[np.argmax(np.abs(yf[freqs > 0]))]
-            period = 1 / dominant_freq if dominant_freq > 0 else float("inf")
-
-            self.progress_bar.setValue(60)
-
-            # Divide signal into segments based on period
-            segments = []
-            start_idx = level_start_idx
-
-            while start_idx < len(axis_values):
-                end_idx = np.searchsorted(axis_values, axis_values[start_idx] + period)
-                segments.append((start_idx, min(end_idx, len(axis_values))))
-                start_idx = end_idx
-
-            self.progress_bar.setValue(70)
-
-            # Calculate widths for each segment
-            self.detected_widths = []
-            z_min_period = z_max - 0.005
-            z_max_period = z_max
+            self._update_progress(90)
 
             self.figure.clear()
             ax = self.figure.add_subplot(111)
-            colors = plt.cm.get_cmap("tab20", len(segments))
+            ax.set_facecolor('white')
+            self.figure.patch.set_facecolor('white')
 
-            for i, (start, end) in enumerate(segments):
-                segment_values = axis_values[start:end]
-                segment_z = filtered_signal[start:end]
+            for spine in ax.spines.values():
+                spine.set_visible(False)
 
-                if len(segment_values) == 0:
-                    self.detected_widths.append(0)
-                    continue
+            ax.plot(axis_values, filtered_signal, color='red', linewidth=2.0, alpha=0.9, label="Signal filtré")
+            ax.scatter(axis_values[peaks], filtered_signal[peaks], color="blue", s=60, label="Pics", zorder=5)
 
-                # Filter segments within range [z_max - 0.005, z_max]
-                if not (
-                    np.max(segment_z) <= z_max_period
-                    and np.max(segment_z) >= z_min_period
-                ):
-                    self.detected_widths.append(0)
-                    continue
-
-                # Find max Z in segment and points near it
-                z_max_segment = np.max(segment_z)
-                mask_z = (segment_z >= z_max_segment - 0.003) & (
-                    segment_z <= z_max_segment
-                )
-                candidate_values = segment_values[mask_z]
-                candidate_z = segment_z[mask_z]
-
-                if len(candidate_values) == 0:
-                    self.detected_widths.append(0)
-                    continue
-
-                # Use DBSCAN to cluster points by Z only
-                points = np.column_stack((candidate_z, np.zeros_like(candidate_z)))
-                dbscan = DBSCAN(eps=0.002, min_samples=5)
-                clusters = dbscan.fit_predict(points)
-
-                # Find cluster with maximum points
-                best_cluster = None
-                max_points = 0
-
-                for cluster_id in set(clusters):
-                    if cluster_id == -1:  # Skip noise
-                        continue
-
-                    cluster_points = candidate_z[clusters == cluster_id]
-                    num_points = len(cluster_points)
-
-                    if num_points > max_points:
-                        cluster_mask = clusters == cluster_id
-                        best_cluster = {
-                            "Z mean": np.mean(cluster_points),
-                            "Min": np.min(candidate_values[cluster_mask]),
-                            "Max": np.max(candidate_values[cluster_mask]),
-                            "Points": num_points,
-                        }
-                        max_points = num_points
-
-                # Calculate width in μm
-                width = (
-                    (best_cluster["Max"] - best_cluster["Min"]) * 1000
-                    if best_cluster
-                    else 0
-                )
-
-                # Skip if width exceeds 50μm
-                if width > 50:
-                    self.statusBar().showMessage(
-                        f"Width {width:.2f} μm exceeds 50 μm. Segment ignored."
-                    )
-                    self.detected_widths.append(0)
-                    continue
-
-                self.detected_widths.append(width)
-
-                # Plot segment and cluster
-                ax.plot(
-                    segment_values, segment_z, color=colors(i), label=f"Period {i+1}"
-                )
-
-                if best_cluster:
-                    ax.hlines(
-                        best_cluster["Z mean"],
-                        best_cluster["Min"],
-                        best_cluster["Max"],
-                        colors="r",
-                        linestyles="-",
-                        linewidth=2,
-                    )
-
-                    # Add width annotation
-                    ax.annotate(
+            for i, width in enumerate(widths):
+                if i < len(peaks):
+                    peak_idx = peaks[i]
+                    peak_height = filtered_signal[peak_idx]
+                    
+                    ax.text(
+                        axis_values[peak_idx],
+                        peak_height + (filtered_signal.max() - filtered_signal.min()) * 0.05,
                         f"{width:.2f} μm",
-                        (
-                            (best_cluster["Min"] + best_cluster["Max"]) / 2,
-                            best_cluster["Z mean"],
-                        ),
-                        xytext=(0, 10),
-                        textcoords="offset points",
                         ha="center",
-                        fontsize=9,
-                        color="blue",
-                        bbox=dict(facecolor="white", alpha=0.7, pad=2),
+                        fontsize=10,
+                        color="orange",
+                        fontweight="bold",
+                        bbox=dict(facecolor="white", alpha=0.8, pad=2, edgecolor="orange"),
                     )
 
-            self.progress_bar.setValue(90)
+            ax.grid(True, linestyle='-', alpha=0.15, color='lightgray')
 
-            # Configure plot
-            ax.set_xlabel("Y (mm)" if mode == "X" else "X (mm)", fontsize=12)
-            ax.set_ylabel("Z (mm)", fontsize=12)
-            ax.set_title(
-                f"Width calculation for {selected_level}",
-                fontsize=14,
-                fontweight="bold",
-            )
-            ax.grid(True, linestyle="--", alpha=0.5)
+            if len(axis_values) > 1:
+                z_range = filtered_signal.max() - filtered_signal.min()
+                
+                if z_range > 0:
+                    ax.set_ylim(filtered_signal.min() - z_range*0.1, 
+                            filtered_signal.max() + z_range*0.15)
 
-            # Add width statistics if available
-            valid_widths = [w for w in self.detected_widths if w > 0]
-            if valid_widths:
-                stats_text = f"Width Statistics:\n"
-                stats_text += f"Mean: {np.mean(valid_widths):.2f} μm\n"
-                stats_text += f"Min: {np.min(valid_widths):.2f} μm\n"
-                stats_text += f"Max: {np.max(valid_widths):.2f} μm\n"
-                stats_text += f"Count: {len(valid_widths)}"
+            ax.tick_params(axis='both', which='major', labelsize=11, colors='black')
+            ax.set_xlabel(axis_label, fontsize=12, fontweight='bold', color='black')
+            ax.set_ylabel("Z (µm)", fontsize=12, fontweight='bold', color='black')
 
-                ax.text(
-                    0.02,
-                    0.02,
-                    stats_text,
-                    transform=ax.transAxes,
-                    fontsize=9,
-                    bbox=dict(facecolor="white", alpha=0.7, boxstyle="round,pad=0.5"),
-                )
-
-                self.statusBar().showMessage(
-                    f"Calculated {len(valid_widths)} widths. Mean width: {np.mean(valid_widths):.2f} μm"
-                )
+            if mode == "Y":
+                equation_title = f"Calcul des largeurs pour Y = {a:.2f}X + {b:.2f}"
             else:
-                self.statusBar().showMessage("No valid widths detected")
-
-            # Legend with limited entries to avoid overcrowding
-            if len(segments) > 10:
-                # Create a custom legend with fewer entries
-                handles, labels = ax.get_legend_handles_labels()
-                ax.legend(handles[:5], labels[:5], loc="best", title="First 5 segments")
-            else:
-                ax.legend(loc="best")
-
-            self.figure.tight_layout()
+                equation_title = f"Calcul des largeurs pour X = {a:.2f}Y + {b:.2f}"
+            
+            ax.set_title(equation_title, fontsize=14, fontweight='bold', color='red')
+            ax.legend()
+            self.figure.tight_layout(pad=1.0)
             self.canvas.draw()
-            self.progress_bar.setValue(100)
-            self.progress_bar.setValue(100)
-            QApplication.processEvents()
-            # Reset progress bar format after a short delay
-            QTimer.singleShot(1000, lambda: self.progress_bar.setFormat("%p%"))
-            QTimer.singleShot(1500, lambda: self.progress_bar.setValue(0))
+            
+            self._update_progress(100)
+            QTimer.singleShot(1000, lambda: self._update_progress(0))
+
+            self.statusBar().showMessage(
+                f"Calculé {len(widths)} largeurs au sommet. Largeur moyenne : {np.mean(widths):.2f} μm"
+            )
 
         except Exception as e:
-            self.statusBar().showMessage(f"Error calculating widths: {str(e)}")
-            if "progress" in locals():
-                self.progress_bar.setValue(100)
-                QApplication.processEvents()
-                # Reset progress bar format after a short delay
-                QTimer.singleShot(1000, lambda: self.progress_bar.setFormat("%p%"))
-                QTimer.singleShot(1500, lambda: self.progress_bar.setValue(0))
+            self.statusBar().showMessage(f"Erreur : {str(e)}")
+            self._update_progress(100)
+            QTimer.singleShot(1000, lambda: self._update_progress(0))
+            import traceback
+            traceback.print_exc()
 
-    def plot_lines(self):
-        """Calculate angles between slopes with enhanced detection"""
+    def calculate_angles(self):
+        self.reset_viz_label_on_other_actions()
         selected_level = self.level_combo.currentText()
-        if not selected_level or not self.points:
+        if not selected_level or self.points is None or len(self.points) == 0:
             self.statusBar().showMessage(
-                "No level selected. Please detect levels first."
+                "Aucun niveau sélectionné. Veuillez d'abord détecter les niveaux."
             )
             return
 
         try:
-            # Parse level parameters
-            parts = selected_level.split(":")
-            level_params = parts[1].strip().split(", ")
-            a = float(level_params[0].replace("A=", ""))
-            b = float(level_params[1].replace("B=", ""))
+            mode, a, b = self._parse_level_text(selected_level)
+            
+            axis_values, original_signal, axis_label = self._generate_signal_data(mode, a, b)
 
-            # Determine mode
-            if "Line in Y" in selected_level:
-                mode = "Y"
-            elif "Line in X" in selected_level:
-                mode = "X"
-            else:
+            if len(axis_values) == 0:
+                self.statusBar().showMessage("Aucune donnée trouvée après le binning")
                 return
 
-            # Get sigma based on resolution category
-            sigma_map = {
-                "*2.5": 0.8,
-                "*5": 2,
-                "*10": 3,
-                "*15": 4,
-                "*25": 5,
-                "*50": 8,
-                "*75": 9,
-                "*100": 10,
-            }
-            sigma = sigma_map.get(self.category_x, 0.8)
+            filtered_signal = gaussian_filter1d(original_signal, sigma=1.5)
+            filtered_signal, axis_values = self.detect_edge_artifacts(filtered_signal, axis_values)
+            candidate_peaks = self._detect_peaks_in_signal(filtered_signal, axis_values)
 
-            # Get filtered signal
-            from scipy.signal import find_peaks
-            import numpy as np
-            from sklearn.linear_model import LinearRegression
-
-            x, y, z = self.points[:, 0], self.points[:, 1], self.points[:, 2]
-
-            # Calculate distances
-            tolerance = 0.01
-            if mode == "X":
-                distances = np.abs(x - (a * y + b))
-            elif mode == "Y":
-                distances = np.abs(y - (a * x + b))
-
-            mask = distances <= tolerance
-            x_filtered, y_filtered, z_filtered = x[mask], y[mask], z[mask]
-
-            if len(x_filtered) == 0:
-                self.statusBar().showMessage("No points found for selected level")
+            if len(candidate_peaks) < 1:
+                self.statusBar().showMessage(f"Aucun pic détecté. Signal : min={np.min(filtered_signal):.1f}, max={np.max(filtered_signal):.1f}, mean={np.mean(filtered_signal):.1f}")
                 return
 
-            # Extract unique values and max Z
-            if mode == "X":
-                unique_y = np.unique(y_filtered)
-                max_z = np.array(
-                    [z_filtered[y_filtered == val].max() for val in unique_y]
+            signal_std = np.std(filtered_signal)
+            inverted_signal = -filtered_signal
+            valleys, _ = find_peaks(inverted_signal, 
+                                prominence=signal_std * 0.1,
+                                distance=len(filtered_signal) // 40)
+            
+            if len(valleys) < 3:
+                sorted_indices = np.argsort(filtered_signal)
+                num_baseline_points = max(5, int(len(filtered_signal) * 0.3))
+                valleys = sorted_indices[:num_baseline_points]
+
+            valley_x = axis_values[valleys]
+            valley_z = filtered_signal[valleys]
+            
+            from sklearn.linear_model import RANSACRegressor, LinearRegression
+            try:
+                ransac = RANSACRegressor(random_state=42, residual_threshold=signal_std*0.5)
+                ransac.fit(valley_x.reshape(-1, 1), valley_z)
+                baseline_slope = ransac.estimator_.coef_[0]
+                baseline_intercept = ransac.estimator_.intercept_
+            except:
+                coefficients = np.polyfit(valley_x, valley_z, 1)
+                baseline_slope = coefficients[0]
+                baseline_intercept = coefficients[1]
+
+            slopes_list = []
+            
+            if not hasattr(self, 'angles_data'):
+                self.angles_data = []
+
+            for i, peak_idx in enumerate(candidate_peaks):
+                peak_pos = axis_values[peak_idx]
+                peak_height = filtered_signal[peak_idx]
+                baseline_at_peak = baseline_slope * peak_pos + baseline_intercept
+                peak_prominence = peak_height - baseline_at_peak
+
+                if peak_prominence < signal_std * 0.1:
+                    continue
+
+                left_boundary, right_boundary = self.find_peak_boundaries(
+                    filtered_signal, peak_idx, baseline_at_peak, peak_prominence
                 )
-                axis_values = unique_y
-            elif mode == "Y":
-                unique_x = np.unique(x_filtered)
-                max_z = np.array(
-                    [z_filtered[x_filtered == val].max() for val in unique_x]
+
+                left_slope_points = self.find_left_slope_points(
+                    filtered_signal, axis_values, peak_idx, left_boundary, 
+                    baseline_at_peak, peak_prominence
                 )
-                axis_values = unique_x
+                
+                if len(left_slope_points) >= 2: 
+                    left_x = axis_values[left_slope_points]
+                    left_y = filtered_signal[left_slope_points]
+                    
+                    regressor = LinearRegression()
+                    regressor.fit(left_x.reshape(-1, 1), left_y)
+                    left_slope = regressor.coef_[0]
+                    left_intercept = regressor.intercept_
+                    
+                    if left_slope > 0.01:  
+                        slopes_list.append((left_slope, left_intercept, left_x, left_y, i, 'montant'))
 
-            # Correct outliers and apply filter
-            def correct_outliers(signal, threshold=1.5):
-                q1, q3 = np.percentile(signal, [25, 75])
-                iqr = q3 - q1
-                lower = q1 - threshold * iqr
-                upper = q3 + threshold * iqr
+                right_slope_points = self.find_right_slope_points(
+                    filtered_signal, axis_values, peak_idx, right_boundary,
+                    baseline_at_peak, peak_prominence
+                )
+                
+                if len(right_slope_points) >= 2:  
+                    right_x = axis_values[right_slope_points]
+                    right_y = filtered_signal[right_slope_points]
+                    
+                    regressor = LinearRegression()
+                    regressor.fit(right_x.reshape(-1, 1), right_y)
+                    right_slope = regressor.coef_[0]
+                    right_intercept = regressor.intercept_
+                    
+                    if right_slope < -0.01: 
+                        slopes_list.append((right_slope, right_intercept, right_x, right_y, i, 'descendant'))
 
-                corrected = signal.copy()
-                outliers = (signal < lower) | (signal > upper)
-                corrected[outliers] = np.nan
-
-                # Handle all NaN case
-                if np.all(np.isnan(corrected)):
-                    return signal
-
-                # Interpolate NaN values
-                valid = ~np.isnan(corrected)
-                indices = np.arange(len(corrected))
-                corrected = np.interp(indices, indices[valid], corrected[valid])
-                return corrected
-
-            corrected_signal = correct_outliers(max_z)
-            filtered_signal = gaussian_filter(corrected_signal, sigma=sigma)
-
-            # Calculate gradients
-            gradients = np.gradient(filtered_signal, axis_values)
-
-            # Detect significant gradients (above 85th percentile)
-            significant_indices = np.where(
-                np.abs(gradients) > np.percentile(np.abs(gradients), 85)
-            )[0]
-
-            if len(significant_indices) == 0:
-                self.statusBar().showMessage("No significant gradients detected")
+            if len(slopes_list) == 0:
+                self.statusBar().showMessage(f"Aucune pente valide détectée parmi {len(candidate_peaks)} pics. Essayez d'ajuster les paramètres.")
                 return
 
-            # Find zero-gradient regions
-            zero_tolerance = 0.1
-            zero_gradient_indices = np.where(np.abs(gradients) < zero_tolerance)[0]
-
-            # Helper function to check for zero gradient between indices
-            def has_zero_gradient_between(i1, i2):
-                start, end = min(i1, i2), max(i1, i2)
-                return np.any(
-                    (zero_gradient_indices > start) & (zero_gradient_indices < end)
-                )
-
-            # Group significant indices by slopes
-            grouped_indices = []
-            current_group = [significant_indices[0]]
-
-            for i in range(1, len(significant_indices)):
-                prev_idx = significant_indices[i - 1]
-                curr_idx = significant_indices[i]
-
-                if has_zero_gradient_between(prev_idx, curr_idx):
-                    grouped_indices.append(current_group)
-                    current_group = [curr_idx]
-                else:
-                    current_group.append(curr_idx)
-
-            if current_group:
-                grouped_indices.append(current_group)
-
-            # Plot results
             self.figure.clear()
             ax = self.figure.add_subplot(111)
+            
+            ax.set_facecolor('white')
+            self.figure.patch.set_facecolor('white')
+            
+            for spine in ax.spines.values():
+                spine.set_visible(False)
 
             ax.plot(
                 axis_values,
                 filtered_signal,
-                "b-",
-                linewidth=1.5,
-                label="Filtered Signal",
+                color='red',
+                linewidth=2.0,
+                alpha=0.9,
+                label=f"Signal filtré (σ=1.5)",
             )
 
-            # Calculate slopes for each group
-            colors = ["r", "g", "c", "m", "y"]
-            slopes_list = []
-            self.angles_data = []
+            ax.scatter(
+                axis_values[candidate_peaks],
+                filtered_signal[candidate_peaks],
+                color="blue",
+                s=50,
+                label="Pics détectés",
+                zorder=5
+            )
 
-            for i, group in enumerate(grouped_indices):
-                group_x = axis_values[group]
-                group_y = filtered_signal[group]
-
-                if len(group_x) < 3:
-                    continue
-
-                # Linear regression for this slope
-                regressor = LinearRegression()
-                regressor.fit(group_x.reshape(-1, 1), group_y)
-                slope = regressor.coef_[0]
-                intercept = regressor.intercept_
-                slopes_list.append(slope)
-
-                # Plot the slope
-                line_x = np.linspace(group_x.min(), group_x.max(), 100)
-                line_y = slope * line_x + intercept
-                color = colors[i % len(colors)]
-                ax.plot(
-                    line_x,
-                    line_y,
-                    linestyle="--",
-                    color=color,
-                    linewidth=2,
-                    label=f"Slope {i + 1}: {slope:.4f}",
-                )
-                ax.scatter(group_x, group_y, color=color, s=30)
-
-            # Detect minima for global regression line
-            inverted_signal = -filtered_signal
-            minima, _ = find_peaks(inverted_signal, prominence=0.001, distance=1)
-
-            if len(minima) == 0:
-                self.statusBar().showMessage("No minima detected")
-                return
-
-            # Use 80% of the lowest minima
-            minima_x_all = axis_values[minima]
-            minima_z_all = filtered_signal[minima]
-
-            percentile_80 = np.percentile(minima_z_all, 80)
-            valid_minima = [
-                idx for idx in minima if filtered_signal[idx] <= percentile_80
-            ]
-
-            if len(valid_minima) < 2:
-                self.statusBar().showMessage("Not enough valid minima for regression")
-                return
-
-            valid_minima = np.array(valid_minima)
-            minima_x = axis_values[valid_minima]
-            minima_z = filtered_signal[valid_minima]
-
-            # Calculate regression line
-            coeffs = np.polyfit(minima_x, minima_z, 1)
-            regression_line = np.poly1d(coeffs)
-            regression_slope = coeffs[0]
-
+            baseline_values = baseline_slope * axis_values + baseline_intercept
             ax.plot(
                 axis_values,
-                regression_line(axis_values),
+                baseline_values,
                 "g--",
                 linewidth=2,
-                label=f"Base Line: Slope {regression_slope:.4f}",
+                label="Ligne de régression",
             )
 
-            # Calculate angles between slopes and regression line
-            for i, slope_pente in enumerate(slopes_list, start=1):
-                angle_radians = np.arctan(
-                    abs(
-                        (slope_pente - regression_slope)
-                        / (1 + slope_pente * regression_slope)
-                    )
-                )
-                angle_degrees = np.degrees(angle_radians)
+            colors = ["orange", "purple", "brown", "pink", "gray", "cyan", "magenta", "darkblue"]
+            
+            valid_angles_count = 0
+            for i, (slope, intercept, segment_x, segment_y, peak_index, side_type) in enumerate(slopes_list):
+                color = colors[i % len(colors)]
 
-                self.angles_data.append(
-                    {"level": selected_level, "plot": i, "angle": angle_degrees}
-                )
+                interior_angle_degrees = np.degrees(np.arctan(1.0 / abs(slope)))
+                
+                if 30.0 <= interior_angle_degrees <= 75.0:
+                    valid_angles_count += 1
 
-                # Add angle annotation to the plot
-                mid_x = np.mean(axis_values)
-                mid_y = regression_line(mid_x)
-                y_offset = (
-                    (i - 1) * 0.05 * (np.max(filtered_signal) - np.min(filtered_signal))
-                )
+                    line_y = slope * segment_x + intercept
+                    ax.plot(segment_x, line_y, color=color, linewidth=3, alpha=0.9)
 
-                ax.text(
-                    mid_x,
-                    mid_y + y_offset,
-                    f"Angle {i}: {angle_degrees:.2f}°",
-                    ha="center",
-                    fontsize=9,
-                    color=colors[(i - 1) % len(colors)],
-                    bbox=dict(facecolor="white", alpha=0.7, boxstyle="round,pad=0.2"),
-                )
+                    self.angles_data.append({
+                        "level": selected_level, 
+                        "plot": peak_index + 1, 
+                        "side": side_type,
+                        "angle": interior_angle_degrees
+                    })
 
-                self.statusBar().showMessage(
-                    f"Angle Slope {i} vs. global regression: {angle_degrees:.2f}°"
-                )
+                    selected_level = self.level_combo.currentText()
+                    valid_angles = [entry["angle"] for entry in self.angles_data 
+                                if entry["level"] == selected_level and 30.0 <= entry["angle"] <= 75.0]
+                    self.stored_angles[selected_level] = valid_angles
 
-            # Configure plot
-            ax.set_title(
-                f"Angle calculation for {selected_level}",
-                fontsize=14,
-                fontweight="bold",
-            )
-            ax.set_xlabel("Y (mm)" if mode == "X" else "X (mm)", fontsize=12)
-            ax.set_ylabel("Z (mm)", fontsize=12)
-            ax.grid(True, linestyle="--", alpha=0.5)
+                    mid_x = (segment_x[0] + segment_x[-1]) / 2
+                    mid_y = (segment_y[0] + segment_y[-1]) / 2
 
-            # Adjust legend for better visibility
-            if len(slopes_list) > 4:
-                # Create a custom legend with limited entries
-                handles, labels = ax.get_legend_handles_labels()
-                # Include signal, base line and first three slopes
-                ax.legend(handles[:5], labels[:5], loc="best", fontsize="small")
-            else:
-                ax.legend(loc="best")
-
-            # Add angle statistics if available
-            if self.angles_data:
-                angles = [
-                    data["angle"]
-                    for data in self.angles_data
-                    if data["level"] == selected_level
-                ]
-                if angles:
-                    stats_text = f"Angle Statistics:\n"
-                    stats_text += f"Mean: {np.mean(angles):.2f}°\n"
-                    stats_text += f"Min: {np.min(angles):.2f}°\n"
-                    stats_text += f"Max: {np.max(angles):.2f}°\n"
-                    stats_text += f"Count: {len(angles)}"
+                    if side_type == 'montant':
+                        ha_align = 'center'
+                        va_align = 'bottom'
+                        y_offset = 2
+                    else:
+                        ha_align = 'center'
+                        va_align = 'top' 
+                        y_offset = -2
 
                     ax.text(
-                        0.02,
-                        0.02,
-                        stats_text,
-                        transform=ax.transAxes,
+                        mid_x,
+                        mid_y + y_offset,
+                        f"{interior_angle_degrees:.1f}°",
+                        ha=ha_align,
+                        va=va_align,
                         fontsize=9,
+                        color=color,
+                        fontweight="bold",
                         bbox=dict(
-                            facecolor="white", alpha=0.7, boxstyle="round,pad=0.5"
-                        ),
+                            facecolor="white", 
+                            alpha=0.9, 
+                            pad=2, 
+                            edgecolor=color,
+                            boxstyle="round,pad=0.2"
+                        )
                     )
 
-            self.figure.tight_layout()
+            ax.grid(True, linestyle='-', alpha=0.15, color='lightgray')
+            
+            if len(axis_values) > 1:
+                axis_range = axis_values.max() - axis_values.min()
+                z_range = filtered_signal.max() - filtered_signal.min()
+                
+                ax.set_xlim(axis_values.min() - axis_range*0.02, 
+                        axis_values.max() + axis_range*0.02)
+                
+                if z_range > 0:
+                    ax.set_ylim(filtered_signal.min() - z_range*0.1, 
+                            filtered_signal.max() + z_range*0.15)
+            
+            ax.tick_params(axis='both', which='major', labelsize=11, colors='black')
+            ax.set_xlabel(axis_label, fontsize=12, fontweight='bold', color='black')
+            ax.set_ylabel("Z (µm)", fontsize=12, fontweight='bold', color='black')
+
+            if mode == "Y":
+                equation_title = f"Calcul d'angles pour Y = {a:.2f}X + {b:.2f}"
+            else:
+                equation_title = f"Calcul d'angles pour X = {a:.2f}Y + {b:.2f}"
+            
+            ax.set_title(equation_title, fontsize=14, fontweight='bold', color='red')
+            ax.legend()
+            self.figure.tight_layout(pad=1.0)
             self.canvas.draw()
 
+            valid_angles = [entry["angle"] for entry in self.angles_data 
+                        if entry["level"] == selected_level and 30.0 <= entry["angle"] <= 75.0]
+            
+            if valid_angles:
+                mean_angle = np.mean(valid_angles)
+                std_angle = np.std(valid_angles)
+                self.statusBar().showMessage(f"Détecté {valid_angles_count} angles. Angle moyen : {mean_angle:.2f}° ± {std_angle:.2f}°")
+            else:
+                total_slopes = len(slopes_list)
+                self.statusBar().showMessage(f"Trouvé {total_slopes} pentes, mais aucune avec angle intérieur valide (30-75°)")
+
         except Exception as e:
-            self.statusBar().showMessage(f"Error calculating angles: {str(e)}")
+            self.statusBar().showMessage(f"Erreur : {str(e)}")
+            import traceback
+            traceback.print_exc()
+    
+    def find_peak_boundaries(self, signal, peak_idx, baseline, prominence):
+        try:
+            gradient = np.gradient(signal)
+            slope_threshold = prominence * 0.05 
 
+            left_boundary = 0
+            for i in range(peak_idx, max(0, peak_idx - 50), -1):
+                if abs(gradient[i]) < slope_threshold or signal[i] <= baseline + prominence * 0.1:
+                    left_boundary = i
+                    break
+
+            right_boundary = len(signal) - 1
+            for i in range(peak_idx, min(len(signal), peak_idx + 50)):
+                if abs(gradient[i]) < slope_threshold or signal[i] <= baseline + prominence * 0.1:
+                    right_boundary = i
+                    break
+            
+            return left_boundary, right_boundary
+            
+        except Exception as e:
+            left_boundary = max(0, peak_idx - 20)
+            right_boundary = min(len(signal) - 1, peak_idx + 20)
+            return left_boundary, right_boundary
+
+    def find_left_slope_points(self, signal, axis_values, peak_idx, left_boundary, baseline, prominence):
+        try:
+            search_region = range(left_boundary, peak_idx)
+            
+            if len(search_region) < 2:
+                search_region = range(max(0, peak_idx - 20), peak_idx)
+
+            min_height = baseline + prominence * 0.4
+            max_height = baseline + prominence * 0.9
+            
+            good_points = []
+            for i in search_region:
+                if min_height <= signal[i] <= max_height:
+                    good_points.append(i)
+            
+            if len(good_points) >= 2:
+                return good_points[-min(8, len(good_points)):]
+
+            min_height = baseline + prominence * 0.3
+            max_height = baseline + prominence * 0.8
+            
+            fallback_points = []
+            for i in search_region:
+                if min_height <= signal[i] <= max_height:
+                    fallback_points.append(i)
+            
+            if len(fallback_points) >= 2:
+                return fallback_points[-min(8, len(fallback_points)):]
+
+            final = []
+            for i in search_region:
+                if signal[i] > baseline + prominence * 0.2:
+                    final.append(i)
+            
+            if len(final) >= 2:
+                return final[-min(6, len(final)):]
+
+            return list(search_region[-min(5, len(search_region)):])
+                
+        except Exception as e:
+            return list(range(max(0, peak_idx - 10), peak_idx))
+
+    def find_right_slope_points(self, signal, axis_values, peak_idx, right_boundary, baseline, prominence):
+        try:
+            search_region = range(peak_idx + 1, right_boundary + 1)
+            
+            if len(search_region) < 2:
+                search_region = range(peak_idx + 1, min(len(signal), peak_idx + 21))
+
+            min_height = baseline + prominence * 0.4
+            max_height = baseline + prominence * 0.9
+            
+            good_points = []
+            for i in search_region:
+                if min_height <= signal[i] <= max_height:
+                    good_points.append(i)
+            
+            if len(good_points) >= 2:
+                return good_points[:min(8, len(good_points))]
+
+            min_height = baseline + prominence * 0.3
+            max_height = baseline + prominence * 0.8
+            
+            fallback_points = []
+            for i in search_region:
+                if min_height <= signal[i] <= max_height:
+                    fallback_points.append(i)
+            
+            if len(fallback_points) >= 2:
+                return fallback_points[:min(8, len(fallback_points))]
+
+            final = []
+            for i in search_region:
+                if signal[i] > baseline + prominence * 0.2:
+                    final.append(i)
+            
+            if len(final) >= 2:
+                return final[:min(6, len(final))]
+
+            return list(search_region[:min(5, len(search_region))])
+                
+        except Exception as e:
+            return list(range(peak_idx + 1, min(len(signal), peak_idx + 11)))
+
+    def find_steepest_section(self, gradient, candidate_points, ascending=True):
+        try:
+            if len(candidate_points) < 3:
+                return candidate_points
+
+            window_sizes = [5, 7, 10]
+            best_section = candidate_points
+            best_slope = 0
+            
+            for window_size in window_sizes:
+                if len(candidate_points) < window_size:
+                    continue
+                    
+                for start_idx in range(len(candidate_points) - window_size + 1):
+                    section = candidate_points[start_idx:start_idx + window_size]
+                    avg_gradient = np.mean([gradient[i] for i in section])
+
+                    if ascending:
+                        if avg_gradient > best_slope:
+                            best_slope = avg_gradient
+                            best_section = section
+                    else:
+                        if avg_gradient < best_slope: 
+                            best_slope = avg_gradient
+                            best_section = section
+            
+            return best_section
+            
+        except Exception as e:
+            print(f"Erreur : {e}")
+            return candidate_points
+
+    def detect_edge_artifacts(self, signal, axis):
+        """Détecter et supprimer les artefacts de bord des signaux"""
+        if len(signal) < 20:
+            return signal, axis  
+
+        for check_length in [5, 10, 20, 30]:  
+            if check_length >= len(signal):
+                continue
+                
+            end_segment = signal[-check_length:]
+            main_signal = signal[:-check_length]
+            
+            if len(main_signal) < 10:
+                continue
+
+            main_mean = np.mean(main_signal)
+            main_std = np.std(main_signal)
+            end_mean = np.mean(end_segment)
+            end_min = np.min(end_segment)
+
+            dramatic_drop = (end_min < main_mean - 3 * main_std)  
+            significant_decline = (end_mean < main_mean - 1.5 * main_std) 
+
+            end_diff = np.diff(end_segment)
+            declining_points = np.sum(end_diff < 0) if len(end_diff) > 0 else 0
+            mostly_declining = (declining_points > len(end_diff) * 0.6) if len(end_diff) > 0 else False
+
+            is_artifact = dramatic_drop or significant_decline or mostly_declining
+            
+            if is_artifact:
+
+                trim_point = len(signal) - check_length
+
+                for i in range(len(signal) - 1, max(0, len(signal) - check_length * 2), -1):
+                    if i < len(main_signal) and signal[i] > main_mean - main_std:
+                        trim_point = i + 1
+                        break
+                return signal[:trim_point], axis[:trim_point]
+
+        last_quarter_start = int(len(signal) * 0.75)
+        if last_quarter_start < len(signal) - 5:
+            for i in range(last_quarter_start, len(signal) - 2):
+                drop = signal[i] - signal[i + 1]
+                if drop > 2 * np.std(signal):
+                    return signal[:i+1], axis[:i+1]
+
+        return signal, axis
+    
     def show_all_heights(self):
-        """Display all heights in a table with enhanced styling"""
-        if not self.all_peak_results:
-            self.statusBar().showMessage("No peak heights calculated yet.")
-            return
+            if not hasattr(self, 'detected_levels') or not self.detected_levels:
+                self.statusBar().showMessage("Aucun niveau détecté. Veuillez d'abord détecter les niveaux de grille.")
+                return
 
-        # Create dialog
-        dialog = QDialog(self)
-        dialog.setWindowTitle("All Peak Heights")
-        dialog.setGeometry(300, 200, 600, 400)
-        dialog.setStyleSheet(
-            """
-            QDialog {
-                background-color: #f5f5f5;
-            }
-            QTableWidget {
-                gridline-color: #d0d0d0;
-                alternate-background-color: #f0f0f0;
-            }
-            QPushButton {
-                background-color: #4a86e8;
-                color: white;
-                border-radius: 4px;
-                padding: 6px;
-                font-weight: bold;
-            }
-            QPushButton:hover {
-                background-color: #3a76d8;
-            }
-            QHeaderView::section {
-                background-color: #4a86e8;
-                color: white;
-                padding: 5px;
-                font-weight: bold;
-            }
-        """
-        )
+            try:
+                self._update_progress(0)
+                all_heights_data = []
 
-        layout = QVBoxLayout(dialog)
+                for i, (a, b) in enumerate(self.detected_levels.get("y_levels", [])):
+                    level_text = f"Ligne en Y {i+1}: A={a:.2f}, B={b:.2f}"
+                    if level_text not in self.stored_heights:
+                        self.stored_heights[level_text] = self._calculate_heights_for_level(level_text, "Y", a, b)
+                    
+                    for height in self.stored_heights[level_text]:
+                        all_heights_data.append({
+                            'type_niveau': 'Niveau Y',
+                            'nom_niveau': f"Y{i+1}",
+                            'equation_niveau': f"Y = {a:.2f}X + {b:.2f}",
+                            'hauteur': height
+                        })
 
-        # Add header label
-        header = QLabel("Peak Heights Summary")
-        header.setStyleSheet("font-size: 14px; font-weight: bold;")
-        header.setAlignment(Qt.AlignCenter)
-        layout.addWidget(header)
+                for i, (a, b) in enumerate(self.detected_levels.get("median_y_levels", [])):
+                    level_text = f"Ligne médiane Y {i+1}: A={a:.2f}, B={b:.2f}"
+                    if level_text not in self.stored_heights:
+                        self.stored_heights[level_text] = self._calculate_heights_for_level(level_text, "Y", a, b)
+                    
+                    for height in self.stored_heights[level_text]:
+                        all_heights_data.append({
+                            'type_niveau': 'Y Médian',
+                            'nom_niveau': f"MY{i+1}",
+                            'equation_niveau': f"Y = {a:.2f}X + {b:.2f}",
+                            'hauteur': height
+                        })
 
-        # Create table
-        table = QTableWidget()
-        table.setAlternatingRowColors(True)
-        table.setRowCount(len(self.all_peak_results))
-        table.setColumnCount(2)
-        table.setHorizontalHeaderLabels(["Level", "Height (μm)"])
+                for i, (a, b) in enumerate(self.detected_levels.get("x_levels", [])):
+                    level_text = f"Ligne en X {i+1}: A={a:.2f}, B={b:.2f}"
+                    if level_text not in self.stored_heights:
+                        self.stored_heights[level_text] = self._calculate_heights_for_level(level_text, "X", a, b)
+                    
+                    for height in self.stored_heights[level_text]:
+                        all_heights_data.append({
+                            'type_niveau': 'Niveau X',
+                            'nom_niveau': f"X{i+1}",
+                            'equation_niveau': f"X = {a:.2f}Y + {b:.2f}",
+                            'hauteur': height
+                        })
 
-        # Fill table
-        for i, result in enumerate(self.all_peak_results):
-            table.setItem(i, 0, QTableWidgetItem(result["level"]))
-            table.setItem(i, 1, QTableWidgetItem(f"{result['height']:.4f}"))
+                for i, (a, b) in enumerate(self.detected_levels.get("median_x_levels", [])):
+                    level_text = f"Ligne médiane X {i+1}: A={a:.2f}, B={b:.2f}"
+                    if level_text not in self.stored_heights:
+                        self.stored_heights[level_text] = self._calculate_heights_for_level(level_text, "X", a, b)
+                    
+                    for height in self.stored_heights[level_text]:
+                        all_heights_data.append({
+                            'type_niveau': 'X Médian',
+                            'nom_niveau': f"MX{i+1}",
+                            'equation_niveau': f"X = {a:.2f}Y + {b:.2f}",
+                            'hauteur': height
+                        })
 
-        # Calculate statistics
-        heights = [result["height"] for result in self.all_peak_results]
-        stats_layout = QGridLayout()
+                if not all_heights_data:
+                    self.statusBar().showMessage("Aucune hauteur calculée.")
+                    self._update_progress(100)
+                    QTimer.singleShot(1000, lambda: self._update_progress(0))
+                    return
 
-        stats_layout.addWidget(QLabel("Count:"), 0, 0)
-        stats_layout.addWidget(QLabel(f"{len(heights)}"), 0, 1)
+                self._show_measurement_dialog(
+                    "Résumé des Hauteurs de Pics", 
+                    all_heights_data, 
+                    ["Type de Niveau", "Niveau", "Équation", "Hauteur (μm)"],
+                    "hauteurs",
+                    "toutes_les_hauteurs.xlsx"
+                )
+                
+                self._update_progress(100)
+                QTimer.singleShot(1000, lambda: self._update_progress(0))
 
-        stats_layout.addWidget(QLabel("Mean Height:"), 0, 2)
-        stats_layout.addWidget(QLabel(f"{np.mean(heights):.4f} μm"), 0, 3)
+                heights = [data["hauteur"] for data in all_heights_data]
+                stats_by_type = {}
+                for data in all_heights_data:
+                    level_type = data["type_niveau"]
+                    if level_type not in stats_by_type:
+                        stats_by_type[level_type] = []
+                    stats_by_type[level_type].append(data["hauteur"])
 
-        stats_layout.addWidget(QLabel("Min Height:"), 1, 0)
-        stats_layout.addWidget(QLabel(f"{np.min(heights):.4f} μm"), 1, 1)
+                self.statusBar().showMessage(f"Affiché les hauteurs de tous les {len(stats_by_type)} types de niveau ({len(heights)} mesures totales)")
 
-        stats_layout.addWidget(QLabel("Max Height:"), 1, 2)
-        stats_layout.addWidget(QLabel(f"{np.max(heights):.4f} μm"), 1, 3)
-
-        stats_layout.addWidget(QLabel("Std. Deviation:"), 2, 0)
-        stats_layout.addWidget(QLabel(f"{np.std(heights):.4f} μm"), 2, 1)
-
-        # Create stats group box
-        stats_group = QGroupBox("Statistics")
-        stats_group.setLayout(stats_layout)
-
-        # Add to layout
-        layout.addWidget(table)
-        layout.addWidget(stats_group)
-
-        # Add export button
-        export_btn = QPushButton("Export CSV")
-        export_btn.clicked.connect(
-            lambda: self.export_table_to_csv(table, "peak_heights.csv")
-        )
-
-        # Close button
-        close_btn = QPushButton("Close")
-        close_btn.clicked.connect(dialog.close)
-
-        # Button layout
-        button_layout = QHBoxLayout()
-        button_layout.addWidget(export_btn)
-        button_layout.addWidget(close_btn)
-        layout.addLayout(button_layout)
-
-        table.resizeColumnsToContents()
-        dialog.setLayout(layout)
-        dialog.exec_()
+            except Exception as e:
+                self.statusBar().showMessage(f"Erreur : {str(e)}")
+                self._update_progress(100)
+                QTimer.singleShot(1000, lambda: self._update_progress(0))
+                import traceback
+                traceback.print_exc()
 
     def show_all_distances(self):
-        """Display all distances in a table with enhanced styling"""
-        if not self.detected_distances:
-            self.statusBar().showMessage("No distances calculated yet.")
-            return
+            if not hasattr(self, 'detected_levels') or not self.detected_levels:
+                self.statusBar().showMessage("Aucun niveau détecté. Veuillez d'abord détecter les niveaux de grille.")
+                return
 
-        # Create dialog
-        dialog = QDialog(self)
-        dialog.setWindowTitle("All Distances Between Plots")
-        dialog.setGeometry(300, 200, 800, 400)
-        dialog.setStyleSheet(
-            """
-            QDialog {
-                background-color: #f5f5f5;
-            }
-            QTableWidget {
-                gridline-color: #d0d0d0;
-                alternate-background-color: #f0f0f0;
-            }
-            QPushButton {
-                background-color: #4a86e8;
-                color: white;
-                border-radius: 4px;
-                padding: 6px;
-                font-weight: bold;
-            }
-            QPushButton:hover {
-                background-color: #3a76d8;
-            }
-            QHeaderView::section {
-                background-color: #4a86e8;
-                color: white;
-                padding: 5px;
-                font-weight: bold;
-            }
-        """
-        )
+            try:
+                self._update_progress(0)
+                all_distances_data = []
 
-        layout = QVBoxLayout(dialog)
+                for i, (a, b) in enumerate(self.detected_levels.get("y_levels", [])):
+                    level_text = f"Ligne en Y {i+1}: A={a:.2f}, B={b:.2f}"
+                    if level_text not in self.stored_distances:
+                        self.stored_distances[level_text] = self._calculate_distances_for_level(level_text, "Y", a, b)
+                    
+                    for j, distance in enumerate(self.stored_distances[level_text]):
+                        all_distances_data.append({
+                            'type_niveau': 'Niveau Y',
+                            'nom_niveau': f"Y{i+1}",
+                            'equation_niveau': f"Y = {a:.2f}X + {b:.2f}",
+                            'paire_pics': f"P{j+1} → P{j+2}",
+                            'distance': distance
+                        })
 
-        # Add header label
-        header = QLabel("Plot Distances Summary")
-        header.setStyleSheet("font-size: 14px; font-weight: bold;")
-        header.setAlignment(Qt.AlignCenter)
-        layout.addWidget(header)
+                for i, (a, b) in enumerate(self.detected_levels.get("median_y_levels", [])):
+                    level_text = f"Ligne médiane Y {i+1}: A={a:.2f}, B={b:.2f}"
+                    if level_text not in self.stored_distances:
+                        self.stored_distances[level_text] = self._calculate_distances_for_level(level_text, "Y", a, b)
+                    
+                    for j, distance in enumerate(self.stored_distances[level_text]):
+                        all_distances_data.append({
+                            'type_niveau': 'Y Médian',
+                            'nom_niveau': f"MY{i+1}",
+                            'equation_niveau': f"Y = {a:.2f}X + {b:.2f}",
+                            'paire_pics': f"P{j+1} → P{j+2}",
+                            'distance': distance
+                        })
 
-        # Create table
-        table = QTableWidget()
-        table.setAlternatingRowColors(True)
-        table.setRowCount(len(self.detected_distances))
-        table.setColumnCount(3)
-        table.setHorizontalHeaderLabels(["Level", "Plots", "Distance (μm)"])
+                for i, (a, b) in enumerate(self.detected_levels.get("x_levels", [])):
+                    level_text = f"Ligne en X {i+1}: A={a:.2f}, B={b:.2f}"
+                    if level_text not in self.stored_distances:
+                        self.stored_distances[level_text] = self._calculate_distances_for_level(level_text, "X", a, b)
+                    
+                    for j, distance in enumerate(self.stored_distances[level_text]):
+                        all_distances_data.append({
+                            'type_niveau': 'Niveau X',
+                            'nom_niveau': f"X{i+1}",
+                            'equation_niveau': f"X = {a:.2f}Y + {b:.2f}",
+                            'paire_pics': f"P{j+1} → P{j+2}",
+                            'distance': distance
+                        })
 
-        # Get current level
-        current_level = self.level_combo.currentText()
+                for i, (a, b) in enumerate(self.detected_levels.get("median_x_levels", [])):
+                    level_text = f"Ligne médiane X {i+1}: A={a:.2f}, B={b:.2f}"
+                    if level_text not in self.stored_distances:
+                        self.stored_distances[level_text] = self._calculate_distances_for_level(level_text, "X", a, b)
+                    
+                    for j, distance in enumerate(self.stored_distances[level_text]):
+                        all_distances_data.append({
+                            'type_niveau': 'X Médian',
+                            'nom_niveau': f"MX{i+1}",
+                            'equation_niveau': f"X = {a:.2f}Y + {b:.2f}",
+                            'paire_pics': f"P{j+1} → P{j+2}",
+                            'distance': distance
+                        })
 
-        # Fill table
-        for i, distance in enumerate(self.detected_distances):
-            peak_pair = distance["peak_pair"]
-            distance_value = distance["distance"]
+                if not all_distances_data:
+                    self.statusBar().showMessage("Aucune distance calculée.")
+                    self._update_progress(100)
+                    QTimer.singleShot(1000, lambda: self._update_progress(0))
+                    return
 
-            table.setItem(i, 0, QTableWidgetItem(current_level))
-            table.setItem(
-                i, 1, QTableWidgetItem(f"{peak_pair[0] + 1} --> {peak_pair[1] + 1}")
-            )
-            table.setItem(i, 2, QTableWidgetItem(f"{distance_value:.4f}"))
+                self._show_measurement_dialog(
+                    "Résumé des Distances de Plots", 
+                    all_distances_data, 
+                    ["Type de Niveau", "Niveau", "Équation", "Pics", "Distance (μm)"],
+                    "distances",
+                    "toutes_les_distances.xlsx"
+                )
 
-        # Calculate statistics
-        distances = [dist["distance"] for dist in self.detected_distances]
-        stats_layout = QGridLayout()
+                self._update_progress(100)
+                QTimer.singleShot(1000, lambda: self._update_progress(0))
 
-        stats_layout.addWidget(QLabel("Count:"), 0, 0)
-        stats_layout.addWidget(QLabel(f"{len(distances)}"), 0, 1)
+                distances = [data["distance"] for data in all_distances_data]
+                stats_by_type = {}
+                for data in all_distances_data:
+                    level_type = data["type_niveau"]
+                    if level_type not in stats_by_type:
+                        stats_by_type[level_type] = []
+                    stats_by_type[level_type].append(data["distance"])
 
-        stats_layout.addWidget(QLabel("Mean Distance:"), 0, 2)
-        stats_layout.addWidget(QLabel(f"{np.mean(distances):.4f} μm"), 0, 3)
+                self.statusBar().showMessage(f"Affiché les distances de tous les {len(stats_by_type)} types de niveau ({len(distances)} mesures totales)")
 
-        stats_layout.addWidget(QLabel("Min Distance:"), 1, 0)
-        stats_layout.addWidget(QLabel(f"{np.min(distances):.4f} μm"), 1, 1)
-
-        stats_layout.addWidget(QLabel("Max Distance:"), 1, 2)
-        stats_layout.addWidget(QLabel(f"{np.max(distances):.4f} μm"), 1, 3)
-
-        stats_layout.addWidget(QLabel("Std. Deviation:"), 2, 0)
-        stats_layout.addWidget(QLabel(f"{np.std(distances):.4f} μm"), 2, 1)
-
-        # Create stats group box
-        stats_group = QGroupBox("Statistics")
-        stats_group.setLayout(stats_layout)
-
-        # Add to layout
-        layout.addWidget(table)
-        layout.addWidget(stats_group)
-
-        # Add export button
-        export_btn = QPushButton("Export CSV")
-        export_btn.clicked.connect(
-            lambda: self.export_table_to_csv(table, "plot_distances.csv")
-        )
-
-        # Close button
-        close_btn = QPushButton("Close")
-        close_btn.clicked.connect(dialog.close)
-
-        # Button layout
-        button_layout = QHBoxLayout()
-        button_layout.addWidget(export_btn)
-        button_layout.addWidget(close_btn)
-        layout.addLayout(button_layout)
-
-        table.resizeColumnsToContents()
-        dialog.setLayout(layout)
-        dialog.exec_()
+            except Exception as e:
+                self.statusBar().showMessage(f"Erreur : {str(e)}")
+                self._update_progress(100)
+                QTimer.singleShot(1000, lambda: self._update_progress(0))
+                import traceback
+                traceback.print_exc()
 
     def show_all_widths(self):
-        """Display all widths in a table with enhanced styling"""
-        if not self.detected_widths:
-            self.statusBar().showMessage("No widths calculated yet.")
+        if not hasattr(self, 'detected_levels') or not self.detected_levels:
+            self.statusBar().showMessage("Aucun niveau détecté. Veuillez d'abord détecter les niveaux de grille.")
             return
 
-        # Create dialog
-        dialog = QDialog(self)
-        dialog.setWindowTitle("All Plot Widths")
-        dialog.setGeometry(300, 200, 600, 400)
-        dialog.setStyleSheet(
-            """
-            QDialog {
-                background-color: #f5f5f5;
-            }
-            QTableWidget {
-                gridline-color: #d0d0d0;
-                alternate-background-color: #f0f0f0;
-            }
-            QPushButton {
-                background-color: #4a86e8;
-                color: white;
-                border-radius: 4px;
-                padding: 6px;
-                font-weight: bold;
-            }
-            QPushButton:hover {
-                background-color: #3a76d8;
-            }
-            QHeaderView::section {
-                background-color: #4a86e8;
-                color: white;
-                padding: 5px;
-                font-weight: bold;
-            }
-        """
-        )
+        try:
+            self._update_progress(0, " %p%")
+            all_widths_data = []
 
-        layout = QVBoxLayout(dialog)
+            for i, (a, b) in enumerate(self.detected_levels.get("y_levels", [])):
+                level_text = f"Ligne en Y {i+1}: A={a:.2f}, B={b:.2f}"
+                if level_text not in self.stored_widths:
+                    self.stored_widths[level_text] = self._calculate_widths_for_level(level_text, "Y", a, b)
+                
+                for j, width in enumerate(self.stored_widths[level_text]):
+                    all_widths_data.append({
+                        'type_niveau': 'Niveau Y',
+                        'nom_niveau': f"Y{i+1}",
+                        'equation_niveau': f"Y = {a:.2f}X + {b:.2f}",
+                        'numero_pic': f"P{j+1}",
+                        'largeur': width
+                    })
 
-        # Add header label
-        header = QLabel("Plot Widths Summary")
-        header.setStyleSheet("font-size: 14px; font-weight: bold;")
-        header.setAlignment(Qt.AlignCenter)
-        layout.addWidget(header)
+            for i, (a, b) in enumerate(self.detected_levels.get("median_y_levels", [])):
+                level_text = f"Ligne médiane Y {i+1}: A={a:.2f}, B={b:.2f}"
+                if level_text not in self.stored_widths:
+                    self.stored_widths[level_text] = self._calculate_widths_for_level(level_text, "Y", a, b)
+                
+                for j, width in enumerate(self.stored_widths[level_text]):
+                    all_widths_data.append({
+                        'type_niveau': 'Y Médian',
+                        'nom_niveau': f"MY{i+1}",
+                        'equation_niveau': f"Y = {a:.2f}X + {b:.2f}",
+                        'numero_pic': f"P{j+1}",
+                        'largeur': width
+                    })
 
-        # Create table
-        table = QTableWidget()
-        table.setAlternatingRowColors(True)
+            for i, (a, b) in enumerate(self.detected_levels.get("x_levels", [])):
+                level_text = f"Ligne en X {i+1}: A={a:.2f}, B={b:.2f}"
+                if level_text not in self.stored_widths:
+                    self.stored_widths[level_text] = self._calculate_widths_for_level(level_text, "X", a, b)
+                
+                for j, width in enumerate(self.stored_widths[level_text]):
+                    all_widths_data.append({
+                        'type_niveau': 'Niveau X',
+                        'nom_niveau': f"X{i+1}",
+                        'equation_niveau': f"X = {a:.2f}Y + {b:.2f}",
+                        'numero_pic': f"P{j+1}",
+                        'largeur': width
+                    })
 
-        # Filter out zero values
-        valid_widths = [
-            (i, width) for i, width in enumerate(self.detected_widths) if width > 0
+            for i, (a, b) in enumerate(self.detected_levels.get("median_x_levels", [])):
+                level_text = f"Ligne médiane X {i+1}: A={a:.2f}, B={b:.2f}"
+                if level_text not in self.stored_widths:
+                    self.stored_widths[level_text] = self._calculate_widths_for_level(level_text, "X", a, b)
+                
+                for j, width in enumerate(self.stored_widths[level_text]):
+                    all_widths_data.append({
+                        'type_niveau': 'X Médian',
+                        'nom_niveau': f"MX{i+1}",
+                        'equation_niveau': f"X = {a:.2f}Y + {b:.2f}",
+                        'numero_pic': f"P{j+1}",
+                        'largeur': width
+                    })
+
+            if not all_widths_data:
+                self.statusBar().showMessage("Aucune largeur calculée.")
+                self._update_progress(100)
+                QTimer.singleShot(1000, lambda: self._update_progress(0))
+                return
+
+            self._show_measurement_dialog(
+                "Résumé des Largeurs de Plots", 
+                all_widths_data, 
+                ["Type de Niveau", "Niveau", "Équation", "Pic", "Largeur (μm)"],
+                "largeurs",
+                "toutes_les_largeurs.xlsx"
+            )
+
+            self._update_progress(100)
+            QTimer.singleShot(1000, lambda: self._update_progress(0))
+
+            widths = [data["largeur"] for data in all_widths_data]
+            stats_by_type = {}
+            for data in all_widths_data:
+                level_type = data["type_niveau"]
+                if level_type not in stats_by_type:
+                    stats_by_type[level_type] = []
+                stats_by_type[level_type].append(data["largeur"])
+
+            self.statusBar().showMessage(f"Affiché les largeurs de tous les {len(stats_by_type)} types de niveau ({len(widths)} mesures totales)")
+
+        except Exception as e:
+            self.statusBar().showMessage(f"Erreur : {str(e)}")
+            self._update_progress(100)
+            QTimer.singleShot(1000, lambda: self._update_progress(0))
+            import traceback
+            traceback.print_exc()
+
+    def show_all_angles(self):
+        if not hasattr(self, 'detected_levels') or not self.detected_levels:
+            self.statusBar().showMessage("Aucun niveau détecté. Veuillez d'abord détecter les niveaux de grille.")
+            return
+
+        try:
+            self._update_progress(0, " %p%")
+            all_angles_data = []
+
+            for i, (a, b) in enumerate(self.detected_levels.get("y_levels", [])):
+                level_text = f"Ligne en Y {i+1}: A={a:.2f}, B={b:.2f}"
+                if level_text not in self.stored_angles:
+                    self.stored_angles[level_text] = self._calculate_angles_for_level(level_text, "Y", a, b)
+                
+                for j, angle in enumerate(self.stored_angles[level_text]):
+                    all_angles_data.append({
+                        'type_niveau': 'Niveau Y',
+                        'nom_niveau': f"Y{i+1}",
+                        'equation_niveau': f"Y = {a:.2f}X + {b:.2f}",
+                        'numero_pente': f"Pente {j+1}",
+                        'angle': angle
+                    })
+
+            for i, (a, b) in enumerate(self.detected_levels.get("median_y_levels", [])):
+                level_text = f"Ligne médiane Y {i+1}: A={a:.2f}, B={b:.2f}"
+                if level_text not in self.stored_angles:
+                    self.stored_angles[level_text] = self._calculate_angles_for_level(level_text, "Y", a, b)
+                
+                for j, angle in enumerate(self.stored_angles[level_text]):
+                    all_angles_data.append({
+                        'type_niveau': 'Y Médian',
+                        'nom_niveau': f"MY{i+1}",
+                        'equation_niveau': f"Y = {a:.2f}X + {b:.2f}",
+                        'numero_pente': f"Pente {j+1}",
+                        'angle': angle
+                    })
+
+            for i, (a, b) in enumerate(self.detected_levels.get("x_levels", [])):
+                level_text = f"Ligne en X {i+1}: A={a:.2f}, B={b:.2f}"
+                if level_text not in self.stored_angles:
+                    self.stored_angles[level_text] = self._calculate_angles_for_level(level_text, "X", a, b)
+                
+                for j, angle in enumerate(self.stored_angles[level_text]):
+                    all_angles_data.append({
+                        'type_niveau': 'Niveau X',
+                        'nom_niveau': f"X{i+1}",
+                        'equation_niveau': f"X = {a:.2f}Y + {b:.2f}",
+                        'numero_pente': f"Pente {j+1}",
+                        'angle': angle
+                    })
+
+            for i, (a, b) in enumerate(self.detected_levels.get("median_x_levels", [])):
+                level_text = f"Ligne médiane X {i+1}: A={a:.2f}, B={b:.2f}"
+                if level_text not in self.stored_angles:
+                    self.stored_angles[level_text] = self._calculate_angles_for_level(level_text, "X", a, b)
+                
+                for j, angle in enumerate(self.stored_angles[level_text]):
+                    all_angles_data.append({
+                        'type_niveau': 'X Médian',
+                        'nom_niveau': f"MX{i+1}",
+                        'equation_niveau': f"X = {a:.2f}Y + {b:.2f}",
+                        'numero_pente': f"Pente {j+1}",
+                        'angle': angle
+                    })
+
+            if not all_angles_data:
+                self.statusBar().showMessage("Aucun angle calculé.")
+                self._update_progress(100)
+                QTimer.singleShot(1000, lambda: self._update_progress(0))
+                return
+
+            self._show_measurement_dialog(
+                "Résumé des Angles de Pentes", 
+                all_angles_data, 
+                ["Type de Niveau", "Niveau", "Équation", "Pente", "Angle (°)"],
+                "angles",
+                "tous_les_angles.xlsx"
+            )
+
+            self._update_progress(100)
+            QTimer.singleShot(1000, lambda: self._update_progress(0))
+
+            angles = [data["angle"] for data in all_angles_data]
+            stats_by_type = {}
+            for data in all_angles_data:
+                level_type = data["type_niveau"]
+                if level_type not in stats_by_type:
+                    stats_by_type[level_type] = []
+                stats_by_type[level_type].append(data["angle"])
+
+            self.statusBar().showMessage(f"Affiché les angles de tous les {len(stats_by_type)} types de niveau ({len(angles)} mesures)")
+
+        except Exception as e:
+            self.statusBar().showMessage(f"Erreur : {str(e)}")
+            self._update_progress(100)
+            QTimer.singleShot(1000, lambda: self._update_progress(0))
+            import traceback
+            traceback.print_exc()
+
+    def _add_angles_statistics_to_excel(self, ws, table, start_row, stats_font, stats_fill, border):
+        angles_data = []
+        stats_by_type = {}
+    
+        for row in range(table.rowCount()):
+            type_item = table.item(row, 0)
+            angle_item = table.item(row, 4)
+        
+            if type_item and angle_item:
+                level_type = type_item.text()
+                try:
+                    angle = float(angle_item.text())
+                    angles_data.append(angle)
+                
+                    if level_type not in stats_by_type:
+                        stats_by_type[level_type] = []
+                    stats_by_type[level_type].append(angle)
+                except:
+                    continue
+    
+        if not angles_data:
+            return
+
+        ws.cell(row=start_row, column=1, value="STATISTIQUES GLOBALES").font = Font(bold=True, size=14)
+        start_row += 2
+
+        type_counts = {k: len(v) for k, v in stats_by_type.items()}
+        counts_text = " | ".join([f"{k}: {v}" for k, v in type_counts.items()])
+     
+        global_stats = [
+            ("Total des Mesures :", len(angles_data)),
+            ("Moyenne Globale :", f"{np.mean(angles_data):.2f}°"),
+            ("Min Global :", f"{np.min(angles_data):.2f}°"),
+            ("Max Global :", f"{np.max(angles_data):.2f}°"),
+            ("Écart-Type :", f"{np.std(angles_data):.2f}°"),
+            ("Comptes par Type :", counts_text)
         ]
 
-        table.setRowCount(len(valid_widths))
-        table.setColumnCount(2)
-        table.setHorizontalHeaderLabels(["Period", "Width (μm)"])
+        row_offset = 0
+        for i, (stat_name, stat_value) in enumerate(global_stats[:-1]):
+            if i < 3:  
+                ws.cell(row=start_row + row_offset, column=1, value=stat_name).font = stats_font
+                ws.cell(row=start_row + row_offset, column=2, value=stat_value).font = stats_font
+                ws.cell(row=start_row + row_offset, column=1).fill = stats_fill
+                ws.cell(row=start_row + row_offset, column=2).fill = stats_fill
+                ws.cell(row=start_row + row_offset, column=1).border = border
+                ws.cell(row=start_row + row_offset, column=2).border = border
+                row_offset += 1
+            else: 
+                ws.cell(row=start_row + (i-3), column=4, value=stat_name).font = stats_font
+                ws.cell(row=start_row + (i-3), column=5, value=stat_value).font = stats_font
+                ws.cell(row=start_row + (i-3), column=4).fill = stats_fill
+                ws.cell(row=start_row + (i-3), column=5).fill = stats_fill
+                ws.cell(row=start_row + (i-3), column=4).border = border
+                ws.cell(row=start_row + (i-3), column=5).border = border
 
-        # Fill table
-        for row, (i, width) in enumerate(valid_widths):
-            table.setItem(row, 0, QTableWidgetItem(f"Period {i+1}"))
-            table.setItem(row, 1, QTableWidgetItem(f"{width:.4f}"))
+        ws.cell(row=start_row + 3, column=1, value="Comptes par Type :").font = stats_font
+        ws.cell(row=start_row + 3, column=2, value=counts_text).font = stats_font
+        ws.cell(row=start_row + 3, column=1).fill = stats_fill
+        ws.cell(row=start_row + 3, column=2).fill = stats_fill
+        ws.cell(row=start_row + 3, column=1).border = border
+        ws.cell(row=start_row + 3, column=2).border = border
+        
+        start_row += 6
 
-        # Calculate statistics from non-zero widths
-        widths = [width for width in self.detected_widths if width > 0]
+        ws.cell(row=start_row, column=1, value="STATISTIQUES PAR TYPE DE NIVEAU").font = Font(bold=True, size=14)
+        start_row += 2
 
-        if widths:
-            stats_layout = QGridLayout()
+        for level_type, type_angles in stats_by_type.items():
+            ws.cell(row=start_row, column=1, value=f"{level_type}:").font = stats_font
+            ws.cell(row=start_row, column=1).fill = stats_fill
+            ws.cell(row=start_row, column=1).border = border
 
-            stats_layout.addWidget(QLabel("Count:"), 0, 0)
-            stats_layout.addWidget(QLabel(f"{len(widths)}"), 0, 1)
+            ws.cell(row=start_row, column=2, value=f"Compte : {len(type_angles)}").font = stats_font
+            ws.cell(row=start_row, column=2).border = border
 
-            stats_layout.addWidget(QLabel("Mean Width:"), 0, 2)
-            stats_layout.addWidget(QLabel(f"{np.mean(widths):.4f} μm"), 0, 3)
+            ws.cell(row=start_row, column=3, value=f"Moyenne : {np.mean(type_angles):.2f}°").font = stats_font
+            ws.cell(row=start_row, column=3).border = border
 
-            stats_layout.addWidget(QLabel("Min Width:"), 1, 0)
-            stats_layout.addWidget(QLabel(f"{np.min(widths):.4f} μm"), 1, 1)
+            ws.cell(row=start_row, column=4, value=f"Écart-Type : {np.std(type_angles):.2f}°").font = stats_font
+            ws.cell(row=start_row, column=4).border = border
+            
+            start_row += 1
 
-            stats_layout.addWidget(QLabel("Max Width:"), 1, 2)
-            stats_layout.addWidget(QLabel(f"{np.max(widths):.4f} μm"), 1, 3)
-
-            stats_layout.addWidget(QLabel("Std. Deviation:"), 2, 0)
-            stats_layout.addWidget(QLabel(f"{np.std(widths):.4f} μm"), 2, 1)
-
-            # Create stats group box
-            stats_group = QGroupBox("Statistics")
-            stats_group.setLayout(stats_layout)
-
-            # Add to layout
-            layout.addWidget(table)
-            layout.addWidget(stats_group)
-        else:
-            # No valid widths case
-            layout.addWidget(table)
-            layout.addWidget(QLabel("No valid width measurements available."))
-
-        # Add export button
-        export_btn = QPushButton("Export CSV")
-        export_btn.clicked.connect(
-            lambda: self.export_table_to_csv(table, "plot_widths.csv")
+    def export_table_to_excel(self, table, default_filename):
+        default_filename = default_filename.replace('.csv', '.xlsx')
+        
+        file_name, _ = QFileDialog.getSaveFileName(
+            self, "Sauvegarder les données", default_filename, "Fichiers Excel (*.xlsx)"
         )
 
-        # Close button
-        close_btn = QPushButton("Close")
-        close_btn.clicked.connect(dialog.close)
+        if file_name:
+            try:
+                from openpyxl import Workbook
+                from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 
-        # Button layout
-        button_layout = QHBoxLayout()
-        button_layout.addWidget(export_btn)
-        button_layout.addWidget(close_btn)
-        layout.addLayout(button_layout)
+                wb = Workbook()
+                ws = wb.active
+                ws.title = "Données"
 
-        table.resizeColumnsToContents()
-        dialog.setLayout(layout)
-        dialog.exec_()
+                header_font = Font(bold=True, color="FFFFFF")
+                header_fill = PatternFill(start_color="4a86e8", end_color="4a86e8", fill_type="solid")
+                stats_font = Font(bold=True, color="2c3e50")
+                stats_fill = PatternFill(start_color="f0f0f0", end_color="f0f0f0", fill_type="solid")
+                border = Border(left=Side(style='thin'), right=Side(style='thin'), 
+                               top=Side(style='thin'), bottom=Side(style='thin'))
 
-    def show_angles(self):
-        """Display all angles in a table with enhanced styling"""
-        if not self.angles_data:
-            self.statusBar().showMessage("No angles calculated yet.")
+                headers = []
+                for col in range(table.columnCount()):
+                    header_item = table.horizontalHeaderItem(col)
+                    if header_item:
+                        headers.append(header_item.text())
+                    else:
+                        headers.append(f"Colonne {col + 1}")
+
+                for col_idx, header in enumerate(headers, 1):
+                    cell = ws.cell(row=1, column=col_idx, value=header)
+                    cell.font = header_font
+                    cell.fill = header_fill
+                    cell.alignment = Alignment(horizontal="center")
+                    cell.border = border
+
+                for row in range(table.rowCount()):
+                    for col in range(table.columnCount()):
+                        item = table.item(row, col)
+                        if item:
+                            cell_value = item.text()
+                            try:
+                                if '.' in cell_value:
+                                    cell_value = float(cell_value.replace(',', '.'))
+                                elif cell_value.isdigit():
+                                    cell_value = int(cell_value)
+                            except:
+                                pass  
+                            
+                            cell = ws.cell(row=row + 2, column=col + 1, value=cell_value)
+                            cell.border = border
+                        else:
+                            cell = ws.cell(row=row + 2, column=col + 1, value="")
+                            cell.border = border
+
+                data_start_row = table.rowCount() + 4
+
+                if "hauteurs" in default_filename.lower():
+                    self._add_heights_statistics_to_excel(ws, table, data_start_row, stats_font, stats_fill, border)
+                elif "distances" in default_filename.lower():
+                    self._add_distances_statistics_to_excel(ws, table, data_start_row, stats_font, stats_fill, border)
+                elif "largeurs" in default_filename.lower():
+                    self._add_widths_statistics_to_excel(ws, table, data_start_row, stats_font, stats_fill, border)
+                elif "angles" in default_filename.lower():
+                    self._add_angles_statistics_to_excel(ws, table, data_start_row, stats_font, stats_fill, border)
+
+                for column in ws.columns:
+                    max_length = 0
+                    column_letter = column[0].column_letter
+                    for cell in column:
+                        try:
+                            if len(str(cell.value)) > max_length:
+                                max_length = len(str(cell.value))
+                        except:
+                            pass
+                    adjusted_width = min(max_length + 2, 50)
+                    ws.column_dimensions[column_letter].width = adjusted_width
+
+                wb.save(file_name)
+                
+                self.statusBar().showMessage(f"Données et statistiques exportées vers {file_name}")
+                
+            except ImportError:
+                QMessageBox.warning(
+                    self, "Export Excel", 
+                    "Le module openpyxl est requis pour l'export Excel.\n"
+                    "Export en CSV à la place."
+                )
+                csv_filename = file_name.replace('.xlsx', '.csv')
+                self.export_table_to_csv(table, csv_filename)
+                
+            except Exception as e:
+                QMessageBox.critical(
+                    self, "Erreur d'exportation", f"Erreur lors de l'exportation des données : {str(e)}"
+                )
+
+    def _add_heights_statistics_to_excel(self, ws, table, start_row, stats_font, stats_fill, border):
+        heights_data = []
+        stats_by_type = {}
+        
+        for row in range(table.rowCount()):
+            type_item = table.item(row, 0)
+            height_item = table.item(row, 3) 
+            
+            if type_item and height_item:
+                level_type = type_item.text()
+                try:
+                    height = float(height_item.text())
+                    heights_data.append(height)
+                    
+                    if level_type not in stats_by_type:
+                        stats_by_type[level_type] = []
+                    stats_by_type[level_type].append(height)
+                except:
+                    continue
+        
+        if not heights_data:
             return
 
-        # Create dialog
+        ws.cell(row=start_row, column=1, value="STATISTIQUES GLOBALES").font = Font(bold=True, size=14)
+        start_row += 2
+
+        type_counts = {k: len(v) for k, v in stats_by_type.items()}
+        counts_text = " | ".join([f"{k}: {v}" for k, v in type_counts.items()])
+
+        global_stats = [
+            ("Total des Mesures :", len(heights_data)),
+            ("Moyenne Globale :", f"{np.mean(heights_data):.4f} μm"),
+            ("Min Global :", f"{np.min(heights_data):.4f} μm"),
+            ("Max Global :", f"{np.max(heights_data):.4f} μm"),
+            ("Écart-Type :", f"{np.std(heights_data):.4f} μm"),
+            ("Comptes par Type :", counts_text)
+        ]
+
+        row_offset = 0
+        for i, (stat_name, stat_value) in enumerate(global_stats[:-1]):  
+            if i < 3: 
+                ws.cell(row=start_row + row_offset, column=1, value=stat_name).font = stats_font
+                ws.cell(row=start_row + row_offset, column=2, value=stat_value).font = stats_font
+                ws.cell(row=start_row + row_offset, column=1).fill = stats_fill
+                ws.cell(row=start_row + row_offset, column=2).fill = stats_fill
+                ws.cell(row=start_row + row_offset, column=1).border = border
+                ws.cell(row=start_row + row_offset, column=2).border = border
+                row_offset += 1
+            else:  
+                ws.cell(row=start_row + (i-3), column=4, value=stat_name).font = stats_font
+                ws.cell(row=start_row + (i-3), column=5, value=stat_value).font = stats_font
+                ws.cell(row=start_row + (i-3), column=4).fill = stats_fill
+                ws.cell(row=start_row + (i-3), column=5).fill = stats_fill
+                ws.cell(row=start_row + (i-3), column=4).border = border
+                ws.cell(row=start_row + (i-3), column=5).border = border
+
+        ws.cell(row=start_row + 3, column=1, value="Comptes par Type :").font = stats_font
+        ws.cell(row=start_row + 3, column=2, value=counts_text).font = stats_font
+        ws.cell(row=start_row + 3, column=1).fill = stats_fill
+        ws.cell(row=start_row + 3, column=2).fill = stats_fill
+        ws.cell(row=start_row + 3, column=1).border = border
+        ws.cell(row=start_row + 3, column=2).border = border
+        
+        start_row += 6
+
+        ws.cell(row=start_row, column=1, value="STATISTIQUES PAR TYPE DE NIVEAU").font = Font(bold=True, size=14)
+        start_row += 2
+
+        for level_type, type_heights in stats_by_type.items():
+            ws.cell(row=start_row, column=1, value=f"{level_type}:").font = stats_font
+            ws.cell(row=start_row, column=1).fill = stats_fill
+            ws.cell(row=start_row, column=1).border = border
+
+            ws.cell(row=start_row, column=2, value=f"Compte : {len(type_heights)}").font = stats_font
+            ws.cell(row=start_row, column=2).border = border
+
+            ws.cell(row=start_row, column=3, value=f"Moyenne : {np.mean(type_heights):.3f}μm").font = stats_font
+            ws.cell(row=start_row, column=3).border = border
+
+            ws.cell(row=start_row, column=4, value=f"Écart-Type : {np.std(type_heights):.3f}μm").font = stats_font
+            ws.cell(row=start_row, column=4).border = border
+            
+            start_row += 1
+
+    def _add_distances_statistics_to_excel(self, ws, table, start_row, stats_font, stats_fill, border):
+        distances_data = []
+        stats_by_type = {}
+        
+        for row in range(table.rowCount()):
+            type_item = table.item(row, 0)
+            distance_item = table.item(row, 4)
+            
+            if type_item and distance_item:
+                level_type = type_item.text()
+                try:
+                    distance = float(distance_item.text())
+                    distances_data.append(distance)
+                    
+                    if level_type not in stats_by_type:
+                        stats_by_type[level_type] = []
+                    stats_by_type[level_type].append(distance)
+                except:
+                    continue
+        
+        if not distances_data:
+            return
+
+        ws.cell(row=start_row, column=1, value="STATISTIQUES GLOBALES").font = Font(bold=True, size=14)
+        start_row += 2
+
+        type_counts = {k: len(v) for k, v in stats_by_type.items()}
+        counts_text = " | ".join([f"{k}: {v}" for k, v in type_counts.items()])
+
+        global_stats = [
+            ("Total des Mesures :", len(distances_data)),
+            ("Moyenne Globale :", f"{np.mean(distances_data):.4f} μm"),
+            ("Min Global :", f"{np.min(distances_data):.4f} μm"),
+            ("Max Global :", f"{np.max(distances_data):.4f} μm"),
+            ("Écart-Type :", f"{np.std(distances_data):.4f} μm"),
+            ("Comptes par Type :", counts_text)
+        ]
+
+        row_offset = 0
+        for i, (stat_name, stat_value) in enumerate(global_stats[:-1]): 
+            if i < 3:  
+                ws.cell(row=start_row + row_offset, column=1, value=stat_name).font = stats_font
+                ws.cell(row=start_row + row_offset, column=2, value=stat_value).font = stats_font
+                ws.cell(row=start_row + row_offset, column=1).fill = stats_fill
+                ws.cell(row=start_row + row_offset, column=2).fill = stats_fill
+                ws.cell(row=start_row + row_offset, column=1).border = border
+                ws.cell(row=start_row + row_offset, column=2).border = border
+                row_offset += 1
+            else:  
+                ws.cell(row=start_row + (i-3), column=4, value=stat_name).font = stats_font
+                ws.cell(row=start_row + (i-3), column=5, value=stat_value).font = stats_font
+                ws.cell(row=start_row + (i-3), column=4).fill = stats_fill
+                ws.cell(row=start_row + (i-3), column=5).fill = stats_fill
+                ws.cell(row=start_row + (i-3), column=4).border = border
+                ws.cell(row=start_row + (i-3), column=5).border = border
+
+        ws.cell(row=start_row + 3, column=1, value="Comptes par Type :").font = stats_font
+        ws.cell(row=start_row + 3, column=2, value=counts_text).font = stats_font
+        ws.cell(row=start_row + 3, column=1).fill = stats_fill
+        ws.cell(row=start_row + 3, column=2).fill = stats_fill
+        ws.cell(row=start_row + 3, column=1).border = border
+        ws.cell(row=start_row + 3, column=2).border = border
+        
+        start_row += 6
+
+        ws.cell(row=start_row, column=1, value="STATISTIQUES PAR TYPE DE NIVEAU").font = Font(bold=True, size=14)
+        start_row += 2
+
+        for level_type, type_distances in stats_by_type.items():
+            ws.cell(row=start_row, column=1, value=f"{level_type}:").font = stats_font
+            ws.cell(row=start_row, column=1).fill = stats_fill
+            ws.cell(row=start_row, column=1).border = border
+
+            ws.cell(row=start_row, column=2, value=f"Compte : {len(type_distances)}").font = stats_font
+            ws.cell(row=start_row, column=2).border = border
+
+            ws.cell(row=start_row, column=3, value=f"Moyenne : {np.mean(type_distances):.3f}μm").font = stats_font
+            ws.cell(row=start_row, column=3).border = border
+
+            ws.cell(row=start_row, column=4, value=f"Écart-Type : {np.std(type_distances):.3f}μm").font = stats_font
+            ws.cell(row=start_row, column=4).border = border
+            
+            start_row += 1
+
+    def _add_widths_statistics_to_excel(self, ws, table, start_row, stats_font, stats_fill, border):
+        widths_data = []
+        stats_by_type = {}
+        
+        for row in range(table.rowCount()):
+            type_item = table.item(row, 0)
+            width_item = table.item(row, 4) 
+            
+            if type_item and width_item:
+                level_type = type_item.text()
+                try:
+                    width = float(width_item.text())
+                    widths_data.append(width)
+                    
+                    if level_type not in stats_by_type:
+                        stats_by_type[level_type] = []
+                    stats_by_type[level_type].append(width)
+                except:
+                    continue
+        
+        if not widths_data:
+            return
+
+        ws.cell(row=start_row, column=1, value="STATISTIQUES GLOBALES").font = Font(bold=True, size=14)
+        start_row += 2
+
+        type_counts = {k: len(v) for k, v in stats_by_type.items()}
+        counts_text = " | ".join([f"{k}: {v}" for k, v in type_counts.items()])
+
+        global_stats = [
+            ("Total des Mesures :", len(widths_data)),
+            ("Moyenne Globale :", f"{np.mean(widths_data):.4f} μm"),
+            ("Min Global :", f"{np.min(widths_data):.4f} μm"),
+            ("Max Global :", f"{np.max(widths_data):.4f} μm"),
+            ("Écart-Type :", f"{np.std(widths_data):.4f} μm"),
+            ("Comptes par Type :", counts_text)
+        ]
+
+        row_offset = 0
+        for i, (stat_name, stat_value) in enumerate(global_stats[:-1]):  
+            if i < 3: 
+                ws.cell(row=start_row + row_offset, column=1, value=stat_name).font = stats_font
+                ws.cell(row=start_row + row_offset, column=2, value=stat_value).font = stats_font
+                ws.cell(row=start_row + row_offset, column=1).fill = stats_fill
+                ws.cell(row=start_row + row_offset, column=2).fill = stats_fill
+                ws.cell(row=start_row + row_offset, column=1).border = border
+                ws.cell(row=start_row + row_offset, column=2).border = border
+                row_offset += 1
+            else:  
+                ws.cell(row=start_row + (i-3), column=4, value=stat_name).font = stats_font
+                ws.cell(row=start_row + (i-3), column=5, value=stat_value).font = stats_font
+                ws.cell(row=start_row + (i-3), column=4).fill = stats_fill
+                ws.cell(row=start_row + (i-3), column=5).fill = stats_fill
+                ws.cell(row=start_row + (i-3), column=4).border = border
+                ws.cell(row=start_row + (i-3), column=5).border = border
+
+        ws.cell(row=start_row + 3, column=1, value="Comptes par Type :").font = stats_font
+        ws.cell(row=start_row + 3, column=2, value=counts_text).font = stats_font
+        ws.cell(row=start_row + 3, column=1).fill = stats_fill
+        ws.cell(row=start_row + 3, column=2).fill = stats_fill
+        ws.cell(row=start_row + 3, column=1).border = border
+        ws.cell(row=start_row + 3, column=2).border = border
+        
+        start_row += 6
+
+        ws.cell(row=start_row, column=1, value="STATISTIQUES PAR TYPE DE NIVEAU").font = Font(bold=True, size=14)
+        start_row += 2
+
+        for level_type, type_widths in stats_by_type.items():
+            ws.cell(row=start_row, column=1, value=f"{level_type}:").font = stats_font
+            ws.cell(row=start_row, column=1).fill = stats_fill
+            ws.cell(row=start_row, column=1).border = border
+
+            ws.cell(row=start_row, column=2, value=f"Compte : {len(type_widths)}").font = stats_font
+            ws.cell(row=start_row, column=2).border = border
+
+            ws.cell(row=start_row, column=3, value=f"Moyenne : {np.mean(type_widths):.3f}μm").font = stats_font
+            ws.cell(row=start_row, column=3).border = border
+
+            ws.cell(row=start_row, column=4, value=f"Écart-Type : {np.std(type_widths):.3f}μm").font = stats_font
+            ws.cell(row=start_row, column=4).border = border
+            
+            start_row += 1
+
+    def _get_stl_points(self):
+        """Centralized STL point extraction"""
+        if hasattr(self, 'stl_mesh') and self.stl_mesh is not None:
+            vertices = self.stl_mesh.points.reshape(-1, 3)
+            return vertices[:, 0] * 1000, vertices[:, 1] * 1000, vertices[:, 2] * 1000
+        elif hasattr(self, 'points') and self.points is not None:
+            return self.points[:, 0], self.points[:, 1], self.points[:, 2]
+        return None, None, None
+
+    def _create_standard_grid(self, x, y, grid_size=400):
+        """Standardized grid creation"""
+        x_grid = np.linspace(x.min(), x.max(), grid_size)
+        y_grid = np.linspace(y.min(), y.max(), grid_size)
+        return x_grid, y_grid
+
+    def _update_progress(self, value, text=None):
+        """Centralized progress bar updates"""
+        self.progress_bar.setValue(value)
+        if text:
+            self.progress_bar.setFormat(text)
+        else:
+            self.progress_bar.setFormat("%p%")
+        QApplication.processEvents()
+
+    def _parse_level_text(self, level_text):
+        """Parse level text into components"""
+        if "médiane" in level_text.lower():
+            if "médiane Y" in level_text:
+                mode = "Y"
+            elif "médiane X" in level_text:
+                mode = "X"
+            else:
+                raise ValueError("Format de ligne médiane non reconnu")
+            
+            match = re.search(r'B=([-\d.]+)', level_text)
+            if not match:
+                raise ValueError("Impossible d'extraire la valeur B de la ligne médiane")
+            a, b = 0.0, float(match.group(1))
+        else:
+            match = re.search(r'A=([-\d.]+).*B=([-\d.]+)', level_text)
+            if not match:
+                raise ValueError(f"Impossible d'analyser le niveau : {level_text}")
+            a, b = float(match.group(1)), float(match.group(2))
+            
+            if "Ligne en Y" in level_text or "Line in Y" in level_text:
+                mode = "Y"
+            elif "Ligne en X" in level_text or "Line in X" in level_text:
+                mode = "X"
+            else:
+                raise ValueError(f"Format de niveau non reconnu : {level_text}")
+        
+        return mode, a, b
+
+    def _generate_signal_data(self, mode, a, b):
+        """Centralized signal data generation"""
+        if hasattr(self, 'corrected_grid') and self.corrected_grid is not None and hasattr(self, 'x_grid') and hasattr(self, 'y_grid'):
+            return self._generate_signal_from_corrected_grid(mode, a, b)
+        else:
+            return self._generate_signal_from_stl(mode, a, b)
+
+    def _generate_signal_from_corrected_grid(self, mode, a, b):
+        """Generate signal from corrected grid"""
+        corrected_grid = self.corrected_grid
+        x_grid = self.x_grid
+        y_grid = self.y_grid
+        
+        rows, cols = corrected_grid.shape
+        y_coords, x_coords = np.mgrid[0:rows, 0:cols]
+        y_coords = y_coords.astype(float) / (rows - 1) * (y_grid.max() - y_grid.min()) + y_grid.min()
+        x_coords = x_coords.astype(float) / (cols - 1) * (x_grid.max() - x_grid.min()) + x_grid.min()
+        
+        if mode == "Y":
+            y_idx = np.argmin(np.abs(y_grid - b))
+            z_signal_raw = corrected_grid[y_idx, :]
+            valid_mask = z_signal_raw > 0
+            
+            if np.any(valid_mask):
+                x_valid = x_grid[valid_mask]
+                z_valid = z_signal_raw[valid_mask]
+                axis_values, original_signal = self._bin_signal_data(x_valid, z_valid, 5.0)
+                axis_label = "X (µm)"
+            else:
+                raise ValueError("Aucun point valide trouvé sur cette ligne")
+                
+        else:  # mode == "X"
+            x_idx = np.argmin(np.abs(x_grid - b))
+            z_signal_raw = corrected_grid[:, x_idx]
+            valid_mask = z_signal_raw > 0
+            
+            if np.any(valid_mask):
+                y_valid = y_grid[valid_mask]
+                z_valid = z_signal_raw[valid_mask]
+                axis_values, original_signal = self._bin_signal_data(y_valid, z_valid, 5.0)
+                axis_label = "Y (µm)"
+            else:
+                raise ValueError("Aucun point valide trouvé sur cette ligne")
+        
+        return axis_values, original_signal, axis_label
+
+    def _generate_signal_from_stl(self, mode, a, b):
+        """Generate signal from STL data"""
+        x, y, z = self._get_stl_points()
+        if x is None:
+            raise ValueError("Aucune donnée STL disponible")
+        
+        tolerance = 10.0
+        b_mm = b / 1000.0 if b > 1 else b
+        
+        if mode == "X":
+            distances = np.abs(x - (a * y + b))
+        elif mode == "Y":
+            distances = np.abs(y - (a * x + b))
+        
+        mask = distances <= tolerance
+        x_filtered, y_filtered, z_filtered = x[mask], y[mask], z[mask]
+        
+        if len(x_filtered) == 0:
+            raise ValueError("Aucun point trouvé pour le niveau sélectionné")
+        
+        if mode == "Y":
+            sorted_indices = np.argsort(x_filtered)
+            sorted_coord = x_filtered[sorted_indices]
+            sorted_z = z_filtered[sorted_indices]
+            axis_label = "X (µm)"
+        else:
+            sorted_indices = np.argsort(y_filtered)
+            sorted_coord = y_filtered[sorted_indices]
+            sorted_z = z_filtered[sorted_indices]
+            axis_label = "Y (µm)"
+        
+        axis_values, original_signal = self._bin_signal_data(sorted_coord, sorted_z, 5.0)
+        return axis_values, original_signal, axis_label
+
+    def _bin_signal_data(self, coord_values, z_values, bin_size):
+        """Bin signal data"""
+        coord_min, coord_max = coord_values.min(), coord_values.max()
+        num_bins = int((coord_max - coord_min) / bin_size) + 1
+        
+        bin_coords = []
+        bin_z = []
+        
+        for i in range(num_bins):
+            bin_start = coord_min + i * bin_size
+            bin_end = coord_min + (i + 1) * bin_size
+            
+            mask = (coord_values >= bin_start) & (coord_values < bin_end)
+            if np.any(mask):
+                bin_values = z_values[mask]
+                bin_coords.append((bin_start + bin_end) / 2)
+                bin_z.append(np.mean(bin_values))
+        
+        return np.array(bin_coords), np.array(bin_z)
+
+    def _detect_peaks_in_signal(self, filtered_signal, axis_values):
+        """Centralized peak detection"""
+        signal_range = np.max(filtered_signal) - np.min(filtered_signal)
+        signal_std = np.std(filtered_signal)
+        signal_mean = np.mean(filtered_signal)
+
+        initial_height = signal_mean + signal_std * 0.3
+        initial_prominence = signal_std * 0.2
+        initial_distance = max(3, len(filtered_signal) // 30)
+
+        candidate_peaks, properties = find_peaks(
+            filtered_signal,
+            height=initial_height,
+            prominence=initial_prominence,
+            distance=initial_distance
+        )
+        
+        if len(candidate_peaks) == 0:
+            return np.array([])
+
+        candidate_heights = filtered_signal[candidate_peaks]
+        
+        if len(candidate_heights) >= 3:
+            sorted_heights = np.sort(candidate_heights)
+            q75 = np.percentile(sorted_heights, 75)
+            q25 = np.percentile(sorted_heights, 25)
+            iqr = q75 - q25
+
+            if iqr > signal_std * 0.5:
+                adaptive_threshold = q75 - iqr * 0.2
+            else:
+                adaptive_threshold = signal_mean + signal_std * 0.4
+        else:
+            adaptive_threshold = signal_mean + signal_std * 0.5
+
+        height_mask = candidate_heights >= adaptive_threshold
+        filtered_peaks = candidate_peaks[height_mask]
+        
+        if len(filtered_peaks) > 1:
+            final_heights = filtered_signal[filtered_peaks]
+            max_height = np.max(final_heights)
+            min_relative_height = max_height * 0.15
+            relative_mask = final_heights >= min_relative_height
+            return filtered_peaks[relative_mask]
+        else:
+            return filtered_peaks
+
+    def _show_measurement_dialog(self, title, data, headers, measurement_type, export_filename):
+        """Shared dialog creation for all measurement types"""
         dialog = QDialog(self)
-        dialog.setWindowTitle("Angles between Slopes and Regression Line")
-        dialog.setGeometry(300, 200, 600, 400)
-        dialog.setStyleSheet(
-            """
+        dialog.setWindowTitle(title)
+        dialog.setGeometry(200, 150, 900, 600)
+        dialog.setStyleSheet("""
             QDialog {
                 background-color: #f5f5f5;
             }
@@ -4434,79 +4057,172 @@ class UnifiedInterface(QMainWindow):
                 padding: 5px;
                 font-weight: bold;
             }
-        """
-        )
+            QGroupBox {
+                font-weight: bold;
+                border: 2px solid #d0d0d0;
+                border-radius: 5px;
+                margin-top: 1ex;
+                padding-top: 10px;
+            }
+        """)
 
         layout = QVBoxLayout(dialog)
 
-        # Add header label
-        header = QLabel("Slope Angles Summary")
-        header.setStyleSheet("font-size: 14px; font-weight: bold;")
+        header = QLabel(title + " - Tous les Niveaux Détectés")
+        header.setStyleSheet("font-size: 16px; font-weight: bold; color: #2c3e50;")
         header.setAlignment(Qt.AlignCenter)
         layout.addWidget(header)
 
-        # Create table
         table = QTableWidget()
         table.setAlternatingRowColors(True)
-        table.setRowCount(len(self.angles_data))
-        table.setColumnCount(3)
-        table.setHorizontalHeaderLabels(["Level", "Plot", "Angle (°)"])
+        table.setRowCount(len(data))
+        table.setColumnCount(len(headers))
+        table.setHorizontalHeaderLabels(headers)
 
-        # Fill table
-        for i, angle_data in enumerate(self.angles_data):
-            table.setItem(i, 0, QTableWidgetItem(angle_data["level"]))
-            table.setItem(i, 1, QTableWidgetItem(str(angle_data["plot"])))
-            table.setItem(i, 2, QTableWidgetItem(f"{angle_data['angle']:.2f}"))
+        for i, item_data in enumerate(data):
+            for j, header in enumerate(headers):
+                if header == "Type de Niveau":
+                    value = item_data["type_niveau"]
+                elif header == "Niveau":
+                    value = item_data["nom_niveau"]
+                elif header == "Équation":
+                    value = item_data["equation_niveau"]
+                elif "Hauteur" in header:
+                    value = f"{item_data['hauteur']:.4f}"
+                elif "Distance" in header:
+                    value = f"{item_data['distance']:.2f}"
+                elif "Largeur" in header:
+                    value = f"{item_data['largeur']:.4f}"
+                elif "Angle" in header:
+                    value = f"{item_data['angle']:.2f}"
+                elif "Pics" in header:
+                    value = item_data.get("paire_pics", item_data.get("numero_pic", ""))
+                elif "Pente" in header:
+                    value = item_data.get("numero_pente", "")
+                else:
+                    value = ""
+                
+                table.setItem(i, j, QTableWidgetItem(str(value)))
 
-        # Calculate statistics
-        angles = [data["angle"] for data in self.angles_data]
-        stats_layout = QGridLayout()
+                if item_data["type_niveau"] == "Niveau Y":
+                    color = QColor(0, 0, 255, 30)
+                elif item_data["type_niveau"] == "Niveau X":
+                    color = QColor(0, 128, 0, 30)
+                elif item_data["type_niveau"] == "Y Médian":
+                    color = QColor(238, 130, 238, 30)
+                elif item_data["type_niveau"] == "X Médian":
+                    color = QColor(255, 165, 0, 30)
+                else:
+                    color = QColor(128, 128, 128, 30)
 
-        stats_layout.addWidget(QLabel("Count:"), 0, 0)
-        stats_layout.addWidget(QLabel(f"{len(angles)}"), 0, 1)
-
-        stats_layout.addWidget(QLabel("Mean Angle:"), 0, 2)
-        stats_layout.addWidget(QLabel(f"{np.mean(angles):.2f}°"), 0, 3)
-
-        stats_layout.addWidget(QLabel("Min Angle:"), 1, 0)
-        stats_layout.addWidget(QLabel(f"{np.min(angles):.2f}°"), 1, 1)
-
-        stats_layout.addWidget(QLabel("Max Angle:"), 1, 2)
-        stats_layout.addWidget(QLabel(f"{np.max(angles):.2f}°"), 1, 3)
-
-        stats_layout.addWidget(QLabel("Std. Deviation:"), 2, 0)
-        stats_layout.addWidget(QLabel(f"{np.std(angles):.2f}°"), 2, 1)
-
-        # Create stats group box
-        stats_group = QGroupBox("Statistics")
-        stats_group.setLayout(stats_layout)
-
-        # Add to layout
-        layout.addWidget(table)
-        layout.addWidget(stats_group)
-
-        # Add export button
-        export_btn = QPushButton("Export CSV")
-        export_btn.clicked.connect(
-            lambda: self.export_table_to_csv(table, "slope_angles.csv")
-        )
-
-        # Close button
-        close_btn = QPushButton("Close")
-        close_btn.clicked.connect(dialog.close)
-
-        # Button layout
-        button_layout = QHBoxLayout()
-        button_layout.addWidget(export_btn)
-        button_layout.addWidget(close_btn)
-        layout.addLayout(button_layout)
+                table.item(i, j).setBackground(color)
 
         table.resizeColumnsToContents()
-        dialog.setLayout(layout)
+        layout.addWidget(table)
+
+        self._add_statistics_to_dialog(layout, data, measurement_type)
+
+        button_layout = QHBoxLayout()
+        
+        export_btn = QPushButton("Exporter Excel")
+        export_btn.clicked.connect(lambda: self.export_table_to_excel(table, export_filename))
+        button_layout.addWidget(export_btn)
+
+        close_btn = QPushButton("Fermer")
+        close_btn.clicked.connect(dialog.close)
+        button_layout.addWidget(close_btn)
+
+        layout.addLayout(button_layout)
         dialog.exec_()
 
+    def _add_statistics_to_dialog(self, layout, data, measurement_type):
+        if measurement_type == "hauteurs":
+            values = [item["hauteur"] for item in data]
+            unit = "μm"
+        elif measurement_type == "distances":
+            values = [item["distance"] for item in data]
+            unit = "μm"
+        elif measurement_type == "largeurs":
+            values = [item["largeur"] for item in data]
+            unit = "μm"
+        elif measurement_type == "angles":
+            values = [item["angle"] for item in data]
+            unit = "°"
+        else:
+            return
+
+        stats_by_type = {}
+        for item in data:
+            level_type = item["type_niveau"]
+            if level_type not in stats_by_type:
+                stats_by_type[level_type] = []
+            
+            if measurement_type == "hauteurs":
+                stats_by_type[level_type].append(item["hauteur"])
+            elif measurement_type == "distances":
+                stats_by_type[level_type].append(item["distance"])
+            elif measurement_type == "largeurs":
+                stats_by_type[level_type].append(item["largeur"])
+            elif measurement_type == "angles":
+                stats_by_type[level_type].append(item["angle"])
+
+        overall_stats = QGroupBox(f"Statistiques Globales des {measurement_type.title()}")
+        overall_layout = QGridLayout()
+
+        overall_layout.addWidget(QLabel("Total des Mesures :"), 0, 0)
+        overall_layout.addWidget(QLabel(f"{len(values)}"), 0, 1)
+
+        overall_layout.addWidget(QLabel("Moyenne Globale :"), 0, 2)
+        if measurement_type == "angles":
+            overall_layout.addWidget(QLabel(f"{np.mean(values):.2f} {unit}"), 0, 3)
+        else:
+            overall_layout.addWidget(QLabel(f"{np.mean(values):.4f} {unit}"), 0, 3)
+
+        overall_layout.addWidget(QLabel("Min Global :"), 1, 0)
+        if measurement_type == "angles":
+            overall_layout.addWidget(QLabel(f"{np.min(values):.2f} {unit}"), 1, 1)
+        else:
+            overall_layout.addWidget(QLabel(f"{np.min(values):.4f} {unit}"), 1, 1)
+
+        overall_layout.addWidget(QLabel("Max Global :"), 1, 2)
+        if measurement_type == "angles":
+            overall_layout.addWidget(QLabel(f"{np.max(values):.2f} {unit}"), 1, 3)
+        else:
+            overall_layout.addWidget(QLabel(f"{np.max(values):.4f} {unit}"), 1, 3)
+
+        overall_layout.addWidget(QLabel("Écart-Type :"), 2, 0)
+        if measurement_type == "angles":
+            overall_layout.addWidget(QLabel(f"{np.std(values):.2f} {unit}"), 2, 1)
+        else:
+            overall_layout.addWidget(QLabel(f"{np.std(values):.4f} {unit}"), 2, 1)
+
+        type_counts = {k: len(v) for k, v in stats_by_type.items()}
+        counts_text = " | ".join([f"{k}: {v}" for k, v in type_counts.items()])
+        overall_layout.addWidget(QLabel("Comptes par Type :"), 2, 2)
+        overall_layout.addWidget(QLabel(counts_text), 2, 3)
+
+        overall_stats.setLayout(overall_layout)
+        layout.addWidget(overall_stats)
+
+        type_stats = QGroupBox(f"Statistiques des {measurement_type.title()} par Type de Niveau")
+        type_layout = QGridLayout()
+
+        row = 0
+        for level_type, type_values in stats_by_type.items():
+            type_layout.addWidget(QLabel(f"{level_type}:"), row, 0)
+            type_layout.addWidget(QLabel(f"Compte : {len(type_values)}"), row, 1)
+            if measurement_type == "angles":
+                type_layout.addWidget(QLabel(f"Moyenne : {np.mean(type_values):.2f}{unit}"), row, 2)
+                type_layout.addWidget(QLabel(f"Écart-Type : {np.std(type_values):.2f}{unit}"), row, 3)
+            else:
+                type_layout.addWidget(QLabel(f"Moyenne : {np.mean(type_values):.3f}{unit}"), row, 2)
+                type_layout.addWidget(QLabel(f"Écart-Type : {np.std(type_values):.3f}{unit}"), row, 3)
+            row += 1
+
+        type_stats.setLayout(type_layout)
+        layout.addWidget(type_stats)
+
     def export_table_to_csv(self, table, default_filename):
-        """Export table data to CSV file"""
         file_name, _ = QFileDialog.getSaveFileName(
             self, "Save Data", default_filename, "CSV Files (*.csv)"
         )
@@ -4514,20 +4230,17 @@ class UnifiedInterface(QMainWindow):
         if file_name:
             try:
                 with open(file_name, "w") as f:
-                    # Write header
                     headers = []
                     for col in range(table.columnCount()):
                         headers.append(table.horizontalHeaderItem(col).text())
 
                     f.write(",".join(headers) + "\n")
 
-                    # Write data
                     for row in range(table.rowCount()):
                         row_data = []
                         for col in range(table.columnCount()):
                             item = table.item(row, col)
                             if item:
-                                # Replace commas with semicolons to avoid CSV issues
                                 row_data.append(item.text().replace(",", ";"))
                             else:
                                 row_data.append("")
@@ -4540,979 +4253,625 @@ class UnifiedInterface(QMainWindow):
                     self, "Export Error", f"Error exporting data: {str(e)}"
                 )
 
-    def plot_measurements(self):
-        """Plot measurement curves by X and Y with enhanced visualization"""
-        # Create progress indicator
-        self.progress_bar.setValue(0)
-        self.progress_bar.setFormat("Generating Measurement Curves: %p%")
-        QApplication.processEvents()
-
+    def get_base_height_from_projection(self):
         try:
-            # Organize data by X and Y levels
-            x_heights = {}
-            y_heights = {}
+            base_height = 0
 
-            self.progress_bar.setValue(10)
+            if hasattr(self, 'corrected_grid') and self.corrected_grid is not None:
+                valid_data = self.corrected_grid[self.corrected_grid > 0]
+                if len(valid_data) > 0:
+                    base_height = np.percentile(valid_data, 25)
+                    return base_height
 
-            # Extract heights for all calculated peaks
-            for result in self.all_peak_results:
-                level = result["level"]
-                height = result["height"]
+            if hasattr(self, 'stl_mesh') and self.stl_mesh is not None:
+                vertices = self.stl_mesh.points.reshape(-1, 3)
+                z_values = vertices[:, 2] * 1000 
+                base_height = np.percentile(z_values, 25)
+                return base_height
 
-                if "Line in X" in level:
-                    if level not in x_heights:
-                        x_heights[level] = []
-                    x_heights[level].append(height)
-                elif "Line in Y" in level:
-                    if level not in y_heights:
-                        y_heights[level] = []
-                    y_heights[level].append(height)
+            if hasattr(self, 'points') and self.points is not None:
+                z_values = self.points[:, 2]
+                base_height = np.percentile(z_values, 25)
+                return base_height
 
-            self.progress_bar.setValue(30)
+            return 250.0  
+            
+        except Exception as e:
+            print(f"Erreur : {e}")
+            return 250.0 
 
-            # Calculate averages for X and Y
-            x_levels = sorted(x_heights.keys())
-            y_levels = sorted(y_heights.keys())
+    def collect_all_level_averages(self):
+        try:
+            if not hasattr(self, 'detected_levels') or not self.detected_levels:
+                print("Aucun niveau détecté disponible")
+                return {}
 
-            x_averages = [np.mean(x_heights[level]) for level in x_levels]
-            y_averages = [np.mean(y_heights[level]) for level in y_levels]
+            level_averages = {}
 
-            # Calculate standard deviations
-            x_std_devs = [np.std(x_heights[level]) for level in x_levels]
-            y_std_devs = [np.std(y_heights[level]) for level in y_levels]
+            for i, (a, b) in enumerate(self.detected_levels.get("y_levels", [])):
+                level_text = f"Ligne en Y {i+1}: A={a:.2f}, B={b:.2f}"
+                avg_data = self._get_level_averages_from_stored_data(level_text, "Y", a, b, False)
+                if avg_data:
+                    level_averages[level_text] = avg_data
+ 
+            for i, (a, b) in enumerate(self.detected_levels.get("x_levels", [])):
+                level_text = f"Ligne en X {i+1}: A={a:.2f}, B={b:.2f}"
+                avg_data = self._get_level_averages_from_stored_data(level_text, "X", a, b, False)
+                if avg_data:
+                    level_averages[level_text] = avg_data
 
-            self.progress_bar.setValue(50)
+            for i, (a, b) in enumerate(self.detected_levels.get("median_y_levels", [])):
+                level_text = f"Ligne médiane Y {i+1}: A={a:.2f}, B={b:.2f}"
+                avg_data = self._get_level_averages_from_stored_data(level_text, "Y", a, b, True)
+                if avg_data:
+                    level_averages[level_text] = avg_data
 
-            # Plot results
-            self.figure.clear()
+            for i, (a, b) in enumerate(self.detected_levels.get("median_x_levels", [])):
+                level_text = f"Ligne médiane X {i+1}: A={a:.2f}, B={b:.2f}"
+                avg_data = self._get_level_averages_from_stored_data(level_text, "X", a, b, True)
+                if avg_data:
+                    level_averages[level_text] = avg_data
+            
+            return level_averages
+            
+        except Exception as e:
+            print(f"Erreur : {e}")
+            import traceback
+            traceback.print_exc()
+            return {}
 
-            if x_levels and y_levels:
-                # Create a 2x1 grid of subplots for both X and Y levels
-                gs = self.figure.add_gridspec(2, 1)
+    def _get_level_averages_from_stored_data(self, level_text, mode, a, b, is_median):
+        avg_data = {'is_median': is_median}
 
-                # X levels subplot
-                ax1 = self.figure.add_subplot(gs[0, 0])
-                ax1.errorbar(
-                    x_levels,
-                    x_averages,
-                    yerr=x_std_devs,
-                    fmt="bo-",
-                    linewidth=2,
-                    elinewidth=1,
-                    capsize=5,
-                    label="X Levels",
+        if level_text not in self.stored_heights:
+            self.stored_heights[level_text] = self._calculate_heights_for_level(level_text, mode, a, b)
+        heights = self.stored_heights[level_text]
+        if heights:
+            avg_data['height'] = np.mean(heights)
+
+        if level_text not in self.stored_distances:
+            self.stored_distances[level_text] = self._calculate_distances_for_level(level_text, mode, a, b)
+        distances = self.stored_distances[level_text]
+        if distances:
+            avg_data['distance'] = np.mean(distances)
+
+        if level_text not in self.stored_widths:
+            self.stored_widths[level_text] = self._calculate_widths_for_level(level_text, mode, a, b)
+        widths = self.stored_widths[level_text]
+        if widths:
+            avg_data['width'] = np.mean(widths)
+
+        if level_text not in self.stored_angles:
+            self.stored_angles[level_text] = self._calculate_angles_for_level(level_text, mode, a, b)
+        angles = self.stored_angles[level_text]
+        if angles:
+            avg_data['angle'] = np.mean(angles)
+
+        if any(key in avg_data for key in ['height', 'distance', 'width', 'angle']):
+            print(f"Level {level_text}: h={avg_data.get('height', 0):.1f}, "
+                f"w={avg_data.get('width', 0):.1f}, "
+                f"median={avg_data['is_median']}")
+            return avg_data
+        
+        return None
+
+    def create_elevated_ridge_mesh(self, level_params, base_height, all_peaks_data, foundation_bounds):
+        try:
+            
+            if not all_peaks_data:
+                return []
+            
+            ridge_meshes = []
+
+            ridge_height = level_params.get('height', 15.0)  
+            peak_widths = [p.get('width', 80.0) for p in all_peaks_data]
+            ridge_width = max(peak_widths) if peak_widths else 80.0  
+
+            peak_positions = [(p['x_pos'], p['y_pos']) for p in all_peaks_data]
+            peak_x = [p[0] for p in peak_positions]
+            peak_y = [p[1] for p in peak_positions]
+
+            unique_x = sorted(list(set(peak_x)))
+            unique_y = sorted(list(set(peak_y)))
+
+            x_min_bound, x_max_bound, y_min_bound, y_max_bound, _, _ = foundation_bounds
+
+            for y_pos in unique_y:
+                ridge_mesh = self.create_linear_ridge_mesh(
+                    x_min_bound, x_max_bound, y_pos, y_pos, 
+                    ridge_height, ridge_width, base_height, 'horizontal'
                 )
-                ax1.set_title(
-                    "Average Peak Heights for X Levels", fontsize=14, fontweight="bold"
-                )
-                ax1.set_ylabel("Average Height (μm)", fontsize=12)
-                # Hide x labels for top plot
-                ax1.set_xticklabels([])
-                ax1.grid(True, linestyle="--", alpha=0.5)
-                ax1.legend()
+                
+                if ridge_mesh is not None:
+                    ridge_meshes.append(('horizontal', ridge_mesh))
 
-                # Y levels subplot
-                ax2 = self.figure.add_subplot(gs[1, 0])
-                ax2.errorbar(
-                    y_levels,
-                    y_averages,
-                    yerr=y_std_devs,
-                    fmt="ro-",
-                    linewidth=2,
-                    elinewidth=1,
-                    capsize=5,
-                    label="Y Levels",
+            for x_pos in unique_x:
+                ridge_mesh = self.create_linear_ridge_mesh(
+                    x_pos, x_pos, y_min_bound, y_max_bound,
+                    ridge_height, ridge_width, base_height, 'vertical'
                 )
-                ax2.set_title(
-                    "Average Peak Heights for Y Levels", fontsize=14, fontweight="bold"
-                )
-                ax2.set_xlabel("Level", fontsize=12)
-                ax2.set_ylabel("Average Height (μm)", fontsize=12)
-                ax2.grid(True, linestyle="--", alpha=0.5)
-                ax2.legend()
+                
+                if ridge_mesh is not None:
+                    ridge_meshes.append(('vertical', ridge_mesh))
 
-            elif x_levels:
-                # Only X levels available
-                ax = self.figure.add_subplot(111)
-                ax.errorbar(
-                    x_levels,
-                    x_averages,
-                    yerr=x_std_devs,
-                    fmt="bo-",
-                    linewidth=2,
-                    elinewidth=1,
-                    capsize=5,
-                    label="X Levels",
-                )
-                ax.set_title(
-                    "Average Peak Heights for X Levels", fontsize=14, fontweight="bold"
-                )
-                ax.set_xlabel("Level", fontsize=12)
-                ax.set_ylabel("Average Height (μm)", fontsize=12)
-                ax.grid(True, linestyle="--", alpha=0.5)
-                ax.legend()
+            return ridge_meshes
+            
+        except Exception as e:
+            print(f"Erreur : {e}")
+            return []
 
-            elif y_levels:
-                # Only Y levels available
-                ax = self.figure.add_subplot(111)
-                ax.errorbar(
-                    y_levels,
-                    y_averages,
-                    yerr=y_std_devs,
-                    fmt="ro-",
-                    linewidth=2,
-                    elinewidth=1,
-                    capsize=5,
-                    label="Y Levels",
-                )
-                ax.set_title(
-                    "Average Peak Heights for Y Levels", fontsize=14, fontweight="bold"
-                )
-                ax.set_xlabel("Level", fontsize=12)
-                ax.set_ylabel("Average Height (μm)", fontsize=12)
-                ax.grid(True, linestyle="--", alpha=0.5)
-                ax.legend()
+    def create_linear_ridge_mesh(self, x_start, x_end, y_start, y_end, ridge_height, ridge_width, base_height, direction):
+        try:
+
+            half_width = ridge_width / 2
+            ridge_top = base_height + ridge_height
+            
+            if direction == 'horizontal':
+                points = np.array([
+                    [x_start, y_start - half_width, base_height],
+                    [x_end, y_start - half_width, base_height], 
+                    [x_end, y_start + half_width, base_height],
+                    [x_start, y_start + half_width, base_height],
+
+                    [x_start, y_start - half_width, ridge_top],
+                    [x_end, y_start - half_width, ridge_top],
+                    [x_end, y_start + half_width, ridge_top], 
+                    [x_start, y_start + half_width, ridge_top]
+                ])
             else:
-                # No data available
-                ax = self.figure.add_subplot(111)
-                ax.text(
-                    0.5,
-                    0.5,
-                    "No measurement data available.\nCalculate heights first.",
-                    ha="center",
-                    va="center",
-                    fontsize=14,
-                    transform=ax.transAxes,
-                )
+                points = np.array([
+                    [x_start - half_width, y_start, base_height],
+                    [x_start + half_width, y_start, base_height],
+                    [x_start + half_width, y_end, base_height],
+                    [x_start - half_width, y_end, base_height],
 
-            self.progress_bar.setValue(80)
+                    [x_start - half_width, y_start, ridge_top],
+                    [x_start + half_width, y_start, ridge_top],
+                    [x_start + half_width, y_end, ridge_top],
+                    [x_start - half_width, y_end, ridge_top]
+                ])
 
-            # Add statistics if data is available
-            if x_levels or y_levels:
-                all_heights = []
-                if x_levels:
-                    all_heights.extend(
-                        [
-                            height
-                            for level_heights in x_heights.values()
-                            for height in level_heights
-                        ]
-                    )
-                if y_levels:
-                    all_heights.extend(
-                        [
-                            height
-                            for level_heights in y_heights.values()
-                            for height in level_heights
-                        ]
-                    )
+            faces = [
+                4, 0, 1, 2, 3,  
+                4, 4, 5, 6, 7,  
+                4, 0, 4, 5, 1,  
+                4, 1, 5, 6, 2,  
+                4, 2, 6, 7, 3,  
+                4, 3, 7, 4, 0   
+            ]
 
-                stats_text = f"Overall Statistics:\n"
-                stats_text += f"Total Measurements: {len(all_heights)}\n"
-                stats_text += f"Overall Mean: {np.mean(all_heights):.2f} μm\n"
-                stats_text += f"Overall Std Dev: {np.std(all_heights):.2f} μm"
-
-                # Add text box in a free area
-                if x_levels and y_levels:
-                    ax1.text(
-                        0.02,
-                        0.02,
-                        stats_text,
-                        transform=ax1.transAxes,
-                        fontsize=9,
-                        bbox=dict(
-                            facecolor="white", alpha=0.7, boxstyle="round,pad=0.5"
-                        ),
-                    )
-                elif x_levels:
-                    ax.text(
-                        0.02,
-                        0.02,
-                        stats_text,
-                        transform=ax.transAxes,
-                        fontsize=9,
-                        bbox=dict(
-                            facecolor="white", alpha=0.7, boxstyle="round,pad=0.5"
-                        ),
-                    )
-                elif y_levels:
-                    ax.text(
-                        0.02,
-                        0.02,
-                        stats_text,
-                        transform=ax.transAxes,
-                        fontsize=9,
-                        bbox=dict(
-                            facecolor="white", alpha=0.7, boxstyle="round,pad=0.5"
-                        ),
-                    )
-
-            self.figure.tight_layout()
-            self.canvas.draw()
-            self.progress_bar.setValue(100)
-            self.progress_bar.setValue(100)
-            QApplication.processEvents()
-            # Reset progress bar format after a short delay
-            QTimer.singleShot(1000, lambda: self.progress_bar.setFormat("%p%"))
-            QTimer.singleShot(1500, lambda: self.progress_bar.setValue(0))
-
-            if x_levels or y_levels:
-                self.statusBar().showMessage(
-                    f"Plotted measurement curves: {len(x_levels)} X levels, {len(y_levels)} Y levels"
-                )
-            else:
-                self.statusBar().showMessage("No measurement data available")
-
+            ridge_mesh = pv.PolyData(points, faces)
+            return ridge_mesh
+            
         except Exception as e:
-            self.statusBar().showMessage(f"Error plotting measurements: {str(e)}")
-            if "progress" in locals():
-                self.progress_bar.setValue(100)
-                QApplication.processEvents()
-                # Reset progress bar format after a short delay
-                QTimer.singleShot(1000, lambda: self.progress_bar.setFormat("%p%"))
-                QTimer.singleShot(1500, lambda: self.progress_bar.setValue(0))
+            print(f"Erreur : {e}")
+            return None
 
-    def detect_3d_peaks(self):
-        """Detect peaks in 3D with enhanced visualization"""
-        if self.stl_mesh is None:
-            self.statusBar().showMessage(
-                "No STL mesh loaded. Please import an STL file first."
-            )
-            return
-
+    def create_pyvista_peak_mesh(self, x_pos, y_pos, height, width, angle, base_height):
         try:
-            # Create progress indicator
-            self.progress_bar.setValue(0)
-            self.progress_bar.setFormat("Detecting 3D Peaks: %p%")
-            QApplication.processEvents() 
 
-            # Extract vertices
-            vertices = self.stl_mesh.points.reshape(-1, 3)
-            z = vertices[:, 2]
+            angle_rad = np.deg2rad(max(45, min(angle, 75)))
 
-            self.progress_bar.setValue(10)
+            base_width = height * np.tan(np.pi/2 - angle_rad) * 2.0
 
-            # Determine the base height (5th percentile of Z)
-            base_height = np.percentile(z, 5)
+            base_width = max(base_width, width * 1.2)
 
-            # Create a 2D grid for analysis
-            x, y = vertices[:, 0], vertices[:, 1]
-            grid_size = 200
-            xi = np.linspace(x.min(), x.max(), grid_size)
-            yi = np.linspace(y.min(), y.max(), grid_size)
-            xi_grid, yi_grid = np.meshgrid(xi, yi)
+            half_base = base_width / 2
+            half_top = width / 2
 
-            self.progress_bar.setValue(20)
+            ridge_height = 15.0 
+            peak_base_level = base_height + ridge_height 
+            peak_top_level = peak_base_level + height     
 
-            # Interpolate heights
-            zi_grid = griddata((x, y), z, (xi_grid, yi_grid), method="linear")
+            points = np.array([
+                [x_pos - half_base, y_pos - half_base, peak_base_level],
+                [x_pos + half_base, y_pos - half_base, peak_base_level],
+                [x_pos + half_base, y_pos + half_base, peak_base_level],
+                [x_pos - half_base, y_pos + half_base, peak_base_level],
 
-            self.progress_bar.setValue(40)
-
-            # Apply Gaussian filter for smoothing
-            zi_filtered = gaussian_filter(zi_grid, sigma=1.0)
-
-            self.progress_bar.setValue(50)
-
-            # Find local maxima (peaks)
-            max_filter = zi_filtered.copy()
-            for i in range(1, grid_size - 1):
-                for j in range(1, grid_size - 1):
-                    neighbors = [
-                        zi_filtered[i - 1, j - 1],
-                        zi_filtered[i - 1, j],
-                        zi_filtered[i - 1, j + 1],
-                        zi_filtered[i, j - 1],
-                        zi_filtered[i, j + 1],
-                        zi_filtered[i + 1, j - 1],
-                        zi_filtered[i + 1, j],
-                        zi_filtered[i + 1, j + 1],
-                    ]
-                    if zi_filtered[i, j] <= max(neighbors):
-                        max_filter[i, j] = 0
-
-            self.progress_bar.setValue(70)
-
-            # Extract peak information
-            peaks = []
-            for i in range(1, grid_size - 1):
-                for j in range(1, grid_size - 1):
-                    if max_filter[i, j] > 0:
-                        # Calculate physical coordinates
-                        x_pos = xi[j]
-                        y_pos = yi[i]
-                        z_pos = zi_filtered[i, j]
-
-                        # Calculate top length (estimate)
-                        top_length = 0.05  # Default estimate
-
-                        # Store peak data
-                        peaks.append(
-                            {
-                                "position": (x_pos, y_pos),
-                                "height": z_pos - base_height,
-                                "top_length": top_length,
-                            }
-                        )
-
-            self.progress_bar.setValue(80)
-
-            # Store peaks
-            self.peaks = peaks
-
-            # Update 3D view to show peaks
-            self.plotter.clear()
-            mesh_pv = pv.read(self.stl_mesh.filename)
-            self.plotter.add_mesh(mesh_pv, color="lightgray", opacity=0.7)
-
-            # Add peak points
-            import pyvista as pv
-
-            peak_points = np.array(
-                [
-                    [p["position"][0], p["position"][1], p["height"] + base_height]
-                    for p in peaks
-                ]
-            )
-            if len(peak_points) > 0:
-                peaks_pv = pv.PolyData(peak_points)
-                self.plotter.add_mesh(
-                    peaks_pv, color="red", point_size=10, render_points_as_spheres=True
-                )
-
-                # Add labels for peaks
-                for i, peak in enumerate(peaks):
-                    pos = peak["position"]
-                    height = peak["height"]
-                    self.plotter.add_point_labels(
-                        [[pos[0], pos[1], height + base_height]],
-                        [f"P{i+1}: {height*1000:.1f}μm"],
-                        text_color="black",
-                        font_size=10,
-                        shape_opacity=0.7,
-                    )
-
-            self.plotter.reset_camera()
-            self.plotter.add_axes()
-
-            self.progress_bar.setValue(90)
-
-            # Show analysis dialog
-            dialog = PeakAnalysisDialog(self)
-            dialog.update_analysis(self)
-            self.progress_bar.setValue(100)
-            self.progress_bar.setValue(100)
-            QApplication.processEvents()
-            # Reset progress bar format after a short delay
-            QTimer.singleShot(1000, lambda: self.progress_bar.setFormat("%p%"))
-            QTimer.singleShot(1500, lambda: self.progress_bar.setValue(0))
-            dialog.exec_()
-
-            self.statusBar().showMessage(f"Detected {len(peaks)} 3D peaks")
-
+                [x_pos - half_top, y_pos - half_top, peak_top_level],
+                [x_pos + half_top, y_pos - half_top, peak_top_level],
+                [x_pos + half_top, y_pos + half_top, peak_top_level],
+                [x_pos - half_top, y_pos + half_top, peak_top_level]
+            ])
+            
+            faces = [
+                4, 0, 1, 2, 3,  
+                4, 4, 5, 6, 7,  
+                4, 0, 4, 5, 1,  
+                4, 1, 5, 6, 2,  
+                4, 2, 6, 7, 3,  
+                4, 3, 7, 4, 0   
+            ]
+            
+            peak_mesh = pv.PolyData(points, faces)
+            
+            return peak_mesh
+            
         except Exception as e:
-            self.statusBar().showMessage(f"Error detecting 3D peaks: {str(e)}")
-            if "progress" in locals():
-                self.progress_bar.setValue(100)
-                QApplication.processEvents()
-                # Reset progress bar format after a short delay
-                QTimer.singleShot(1000, lambda: self.progress_bar.setFormat("%p%"))
-                QTimer.singleShot(1500, lambda: self.progress_bar.setValue(0))
+            print(f"Erreur : {e}")
+            return None
 
-    def detect_cavities(self):
-        """Detect cavities with enhanced user interaction and visualization"""
-        if self.stl_mesh is None:
-            self.statusBar().showMessage(
-                "No STL mesh loaded. Please import an STL file first."
-            )
-            return
-
+    def create_solid_base_layer(self, all_peaks_data, base_height):
         try:
-            # Get settings from a dialog
-            dialog = QDialog(self)
-            dialog.setWindowTitle("Cavity Detection Settings")
-            dialog.setGeometry(300, 300, 400, 200)
-            dialog.setStyleSheet(
-                """
-                QDialog {
-                    background-color: #f5f5f5;
-                }
-                QPushButton {
-                    background-color: #4a86e8;
-                    color: white;
-                    border-radius: 4px;
-                    padding: 6px;
-                    font-weight: bold;
-                }
-                QPushButton:hover {
-                    background-color: #3a76d8;
-                }
-                QLabel {
-                    font-weight: bold;
-                }
-                QComboBox {
-                    border: 1px solid #6c6c6c;
-                    border-radius: 3px;
-                    padding: 1px 18px 1px 3px;
-                }
-            """
-            )
+            
+            if not all_peaks_data:
+                return None, None
 
-            layout = QVBoxLayout()
+            peak_x = [p['x_pos'] for p in all_peaks_data]
+            peak_y = [p['y_pos'] for p in all_peaks_data]
+            
+            x_min, x_max = min(peak_x), max(peak_x)
+            y_min, y_max = min(peak_y), max(peak_y)
 
-            # Add header label
-            header = QLabel("Cavity Detection Parameters")
-            header.setStyleSheet("font-size: 14px; font-weight: bold;")
-            header.setAlignment(Qt.AlignCenter)
-            layout.addWidget(header)
+            padding = 100 
 
-            grid_layout = QGridLayout()
+            base_thickness = 30  
 
-            grid_layout.addWidget(QLabel("Grid Resolution:"), 0, 0)
-            grid_resolution = QComboBox()
-            grid_resolution.addItems(["100", "200", "300", "400", "500"])
-            grid_resolution.setCurrentText("300")
-            grid_layout.addWidget(grid_resolution, 0, 1)
+            foundation_top = base_height - 5  
+            foundation_bottom = base_height - base_thickness
 
-            grid_layout.addWidget(QLabel("Smoothing (Sigma):"), 1, 0)
-            sigma = QComboBox()
-            sigma.addItems(["0.1", "0.3", "0.5", "1.0", "2.0"])
-            sigma.setCurrentText("0.5")
-            grid_layout.addWidget(sigma, 1, 1)
+            foundation_bounds = [
+                x_min - padding, x_max + padding,  
+                y_min - padding, y_max + padding,  
+                foundation_bottom, foundation_top  
+            ]
 
-            grid_layout.addWidget(QLabel("Min Area (pixels):"), 2, 0)
-            min_area = QComboBox()
-            min_area.addItems(["5", "10", "20", "30", "50"])
-            min_area.setCurrentText("10")
-            grid_layout.addWidget(min_area, 2, 1)
-
-            layout.addLayout(grid_layout)
-
-            button_layout = QHBoxLayout()
-            cancel_btn = QPushButton("Cancel")
-            ok_btn = QPushButton("OK")
-
-            button_layout.addWidget(cancel_btn)
-            button_layout.addWidget(ok_btn)
-            layout.addLayout(button_layout)
-
-            dialog.setLayout(layout)
-
-            # Connect buttons
-            cancel_btn.clicked.connect(dialog.reject)
-            ok_btn.clicked.connect(dialog.accept)
-
-            # Show dialog and get settings
-            if dialog.exec_() != QDialog.Accepted:
-                return
-
-            grid_res = int(grid_resolution.currentText())
-            sigma_val = float(sigma.currentText())
-            min_area_val = int(min_area.currentText())
-
-            # Create progress indicator
-            self.progress_bar.setValue(0)
-            self.progress_bar.setFormat("Detecting Cavities: %p%")
-            QApplication.processEvents()
-
-            # Extract vertices
-            vertices = self.stl_mesh.points.reshape(-1, 3)
-            x, y, z = vertices[:, 0], vertices[:, 1], vertices[:, 2]
-
-            self.progress_bar.setValue(10)
-
-            # Create 2D grid
-            xi = np.linspace(x.min(), x.max(), grid_res)
-            yi = np.linspace(y.min(), y.max(), grid_res)
-            xi_grid, yi_grid = np.meshgrid(xi, yi)
-
-            self.progress_bar.setValue(20)
-
-            # Interpolate heights to create a 2D height map
-            zi_grid = griddata((x, y), z, (xi_grid, yi_grid), method="linear")
-
-            self.progress_bar.setValue(30)
-
-            # Apply Gaussian filter to smooth the height map
-            zi_filtered = gaussian_filter(zi_grid, sigma=sigma_val)
-
-            self.progress_bar.setValue(40)
-
-            # Auto-detect threshold using Otsu's method
-            from skimage.filters import threshold_otsu
-
-            # Normalize grid for Otsu (mapping to 0-255)
-            zi_norm = (
-                (zi_filtered - np.min(zi_filtered))
-                / (np.max(zi_filtered) - np.min(zi_filtered))
-                * 255
-            ).astype(np.uint8)
-
-            self.progress_bar.setValue(50)
-
-            # Apply Otsu threshold
-            otsu_threshold = threshold_otsu(zi_norm)
-            binary = zi_norm < otsu_threshold
-
-            # Convert back to original scale
-            min_z, max_z = np.min(zi_filtered), np.max(zi_filtered)
-            depth_threshold = min_z + (otsu_threshold / 255.0) * (max_z - min_z)
-
-            # Create binary mask for cavities (regions below threshold)
-            cavity_mask = zi_filtered < depth_threshold
-
-            self.progress_bar.setValue(60)
-
-            # Label connected components
-            from scipy.ndimage import label
-
-            labeled_array, num_features = label(cavity_mask)
-            self.statusBar().showMessage(
-                f"{num_features} initial cavity regions detected"
-            )
-
-            self.progress_bar.setValue(70)
-
-            # Process each labeled region
-            self.cavities = []
-
-            # Physical dimensions of grid cells
-            x_step = (x.max() - x.min()) / (grid_res - 1)
-            y_step = (y.max() - y.min()) / (grid_res - 1)
-            cell_area = x_step * y_step
-
-            for i in range(1, num_features + 1):
-                # Get grid coordinates for this cavity
-                cavity_grid_coords = np.argwhere(labeled_array == i)
-
-                # Skip if too small
-                if len(cavity_grid_coords) < min_area_val:
-                    continue
-
-                # Convert grid coordinates to physical coordinates
-                cavity_phys_coords = np.zeros((len(cavity_grid_coords), 3))
-                cavity_phys_coords[:, 0] = (
-                    x.min() + cavity_grid_coords[:, 1] * x_step
-                )  # x coordinate
-                cavity_phys_coords[:, 1] = (
-                    y.min() + cavity_grid_coords[:, 0] * y_step
-                )  # y coordinate
-
-                # Extract depth values for these coordinates
-                for j, (row, col) in enumerate(cavity_grid_coords):
-                    cavity_phys_coords[j, 2] = zi_filtered[row, col]
-
-                # Calculate cavity metrics
-                area_pixels = len(cavity_grid_coords)
-                physical_area = area_pixels * cell_area
-                avg_depth = np.mean(cavity_phys_coords[:, 2])
-                max_depth = np.min(
-                    cavity_phys_coords[:, 2]
-                )  # Min z value is deepest point
-
-                # Calculate bounding box
-                min_x, min_y = np.min(cavity_phys_coords[:, 0]), np.min(
-                    cavity_phys_coords[:, 1]
-                )
-                max_x, max_y = np.max(cavity_phys_coords[:, 0]), np.max(
-                    cavity_phys_coords[:, 1]
-                )
-                width = max_x - min_x
-                height = max_y - min_y
-
-                # Calculate volume approximation (area * average depth difference from threshold)
-                volume = physical_area * (depth_threshold - avg_depth)
-
-                # Store cavity info
-                self.cavities.append(
-                    {
-                        "id": i,
-                        "area_pixels": area_pixels,
-                        "physical_area": physical_area,
-                        "average_depth": avg_depth,
-                        "max_depth": max_depth,
-                        "width": width,
-                        "height": height,
-                        "volume": volume,
-                        "center_x": (min_x + max_x) / 2,
-                        "center_y": (min_y + max_y) / 2,
-                        "points": cavity_phys_coords,
-                    }
-                )
-
-            self.progress_bar.setValue(80)
-
-            self.statusBar().showMessage(f"Detected {len(self.cavities)} cavities")
-
-            # Update 3D visualization
-            self.plotter.clear()
-            mesh_pv = pv.read(self.stl_mesh.filename)
-            self.plotter.add_mesh(mesh_pv, color="lightgray", opacity=0.6)
-
-            # Add cavity points with different colors
-            import pyvista as pv
-
-            colors = ["red", "blue", "green", "yellow", "magenta", "cyan", "orange"]
-
-            self.progress_bar.setValue(90)
-
-            for i, cavity in enumerate(self.cavities):
-                color = colors[i % len(colors)]
-                cavity_points = cavity["points"]
-
-                if len(cavity_points) > 0:
-                    points = pv.PolyData(cavity_points)
-                    self.plotter.add_mesh(
-                        points,
-                        color=color,
-                        point_size=6,
-                        render_points_as_spheres=True,
-                        label=f"Cavity {cavity['id']}",
-                    )
-
-                    # Add text label at cavity center
-                    center = [
-                        cavity["center_x"],
-                        cavity["center_y"],
-                        cavity["average_depth"],
-                    ]
-                    self.plotter.add_point_labels(
-                        [center],
-                        [f"#{cavity['id']}"],
-                        point_size=0,
-                        font_size=12,
-                        text_color=color,
-                    )
-
-            self.plotter.add_legend()
-            self.plotter.add_axes()
-            self.plotter.reset_camera()
-
-            self.progress_bar.setValue(100)
-            self.progress_bar.setValue(100)
-            QApplication.processEvents()
-            # Reset progress bar format after a short delay
-            QTimer.singleShot(1000, lambda: self.progress_bar.setFormat("%p%"))
-            QTimer.singleShot(1500, lambda: self.progress_bar.setValue(0))
-
-            # Show analysis dialog automatically
-            self.show_3d_analysis()
-
+            foundation_box = pv.Box(bounds=foundation_bounds)
+            
+            return foundation_box, foundation_bounds
+            
         except Exception as e:
-            self.statusBar().showMessage(f"Error detecting cavities: {str(e)}")
-            if "progress" in locals():
-                self.progress_bar.setValue(100)
-                QApplication.processEvents()
-                # Reset progress bar format after a short delay
-                QTimer.singleShot(1000, lambda: self.progress_bar.setFormat("%p%"))
-                QTimer.singleShot(1500, lambda: self.progress_bar.setValue(0))
+            print(f"Erreur : {e}")
+            return None, None
+
+    def setup_reconstruction_plotter(self):
+        try:
+            if hasattr(self, 'reconstruction_plotter'):
+                try:
+                    self.reconstruction_plotter.close()
+                    del self.reconstruction_plotter
+                except:
+                    pass
+
+            if hasattr(self, 'canvas'):
+                self.canvas.hide()
+
+            self.reconstruction_plotter = QtInteractor(self.canvas.parent())
+
+            layout = self.canvas.parent().layout()
+            if layout:
+                layout.replaceWidget(self.canvas, self.reconstruction_plotter.interactor)
+
+            self.reconstruction_plotter.show()
+            return True
+            
+        except Exception as e:
+            print(f"Erreur : {e}")
+            import traceback
+            traceback.print_exc()
+            return False
+
+    def create_grid_base_mesh(self, all_peaks_data, cavity_positions, base_height, cavity_depth):
+        try:
+            if not all_peaks_data:
+                return None
+
+            peak_x = [p['x_pos'] for p in all_peaks_data]
+            peak_y = [p['y_pos'] for p in all_peaks_data]
+            
+            x_min, x_max = min(peak_x), max(peak_x)
+            y_min, y_max = min(peak_y), max(peak_y)
+
+            cavity_level = base_height - cavity_depth
+
+            base_box = pv.Box(bounds=[
+                x_min - 50, x_max + 50,  
+                y_min - 50, y_max + 50, 
+                cavity_level - 5, cavity_level + 5 
+            ])
+            
+            return base_box
+            
+        except Exception as e:
+            print(f"Erreur : {e}")
+            return None
+
+    def create_individual_peak_support(self, x_pos, y_pos, width, base_height, support_thickness=30):
+        try:
+            support_width = width * 1.2 
+            half_support = support_width / 2
+
+            support_box = pv.Box(bounds=[
+                x_pos - half_support, x_pos + half_support, 
+                y_pos - half_support, y_pos + half_support,  
+                base_height - support_thickness, base_height  
+            ])
+            
+            return support_box
+            
+        except Exception as e:
+            print(f"Erreur : {e}")
+            return None
 
     def show_3d_analysis(self):
-        """Show 3D analysis results in an enhanced interactive dialog"""
-        if not self.cavities and not self.peaks:
-            self.statusBar().showMessage(
-                "No 3D analysis results available. Run detection first."
-            )
+        if not hasattr(self, 'barycenters') or not self.barycenters:
+            self.statusBar().showMessage("Aucun pic détecté. Veuillez d'abord détecter les plots.")
             return
 
         try:
-            # Create dialog
-            dialog = QDialog(self)
-            dialog.setWindowTitle("3D Analysis Results")
-            dialog.setGeometry(200, 200, 900, 600)
-            dialog.setStyleSheet(
-                """
-                QDialog {
-                    background-color: #f5f5f5;
+            self.update_viz_label("Reconstruction 3D")
+
+            if not self.setup_reconstruction_plotter():
+                self.statusBar().showMessage("Erreur lors de la configuration du visualiseur 3D")
+                return
+
+            base_height = self.get_base_height_from_projection()
+            
+            level_averages = self.collect_all_level_averages()
+            
+            if not level_averages:
+                level_averages = {
+                    "Default Level": {
+                        'height': 30.0,
+                        'width': 80.0,
+                        'angle': 60.0,
+                        'is_median': False
+                    }
                 }
-                QTableWidget {
-                    gridline-color: #d0d0d0;
-                    alternate-background-color: #f0f0f0;
-                }
-                QPushButton {
-                    background-color: #4a86e8;
-                    color: white;
-                    border-radius: 4px;
-                    padding: 6px;
-                    font-weight: bold;
-                }
-                QPushButton:hover {
-                    background-color: #3a76d8;
-                }
-                QHeaderView::section {
-                    background-color: #4a86e8;
-                    color: white;
-                    padding: 5px;
-                    font-weight: bold;
-                }
-                QTabWidget::pane {
-                    border: 1px solid #d0d0d0;
-                    background-color: white;
-                }
-                QTabBar::tab {
-                    background-color: #e0e0e0;
-                    border: 1px solid #c0c0c0;
-                    border-bottom-color: #d0d0d0;
-                    min-width: 100px;
-                    padding: 8px;
-                }
-                QTabBar::tab:selected {
-                    background-color: white;
-                    border-bottom-color: white;
-                }
-            """
+
+            self.reconstruction_plotter.clear()
+            self.reconstruction_plotter.remove_actor('all')
+
+            regular_levels = {k: v for k, v in level_averages.items() if not v.get('is_median', False)}
+            median_levels = {k: v for k, v in level_averages.items() if v.get('is_median', False)}
+            
+            print(f"Niveaux réguliers : {len(regular_levels)}, Niveaux médians : {len(median_levels)}")
+
+            if regular_levels:
+                peaks_per_level = len(self.barycenters) // len(regular_levels)
+                if peaks_per_level == 0:
+                    peaks_per_level = 1
+            else:
+                peaks_per_level = len(self.barycenters)
+            
+            all_peaks_data = []
+            mesh_count = 0
+
+            foundation_mesh, foundation_bounds = self.create_solid_base_layer(
+                [{'x_pos': pos[0] if isinstance(pos, tuple) else pos[0], 
+                  'y_pos': pos[1] if isinstance(pos, tuple) else pos[1]} for pos in self.barycenters],
+                base_height
             )
-
-            layout = QVBoxLayout(dialog)
-
-            # Add header label
-            header = QLabel("3D Analysis Results")
-            header.setStyleSheet("font-size: 16px; font-weight: bold;")
-            header.setAlignment(Qt.AlignCenter)
-            layout.addWidget(header)
-
-            # Create tabs for different analysis types
-            from PyQt5.QtWidgets import QTabWidget
-
-            tab_widget = QTabWidget()
-
-            # Create cavity analysis tab if available
-            if self.cavities:
-                cavity_widget = QWidget()
-                cavity_layout = QVBoxLayout(cavity_widget)
-
-                # Create table for cavity analysis
-                cavity_table = QTableWidget()
-                cavity_table.setAlternatingRowColors(True)
-                cavity_table.setRowCount(len(self.cavities))
-                cavity_table.setColumnCount(8)
-                cavity_table.setHorizontalHeaderLabels(
-                    [
-                        "ID",
-                        "Area (px)",
-                        "Area (mm²)",
-                        "Avg Depth (mm)",
-                        "Max Depth (mm)",
-                        "Width (mm)",
-                        "Height (mm)",
-                        "Volume (mm³)",
-                    ]
-                )
-
-                for i, cavity in enumerate(self.cavities):
-                    cavity_table.setItem(i, 0, QTableWidgetItem(str(cavity["id"])))
-                    cavity_table.setItem(
-                        i, 1, QTableWidgetItem(str(cavity["area_pixels"]))
+            
+            if foundation_mesh is not None and foundation_bounds is not None:
+                try:
+                    self.reconstruction_plotter.add_mesh(
+                        foundation_mesh,
+                        name="foundation",
+                        color='darkgray',
+                        opacity=0.7,
+                        lighting=False
                     )
-                    cavity_table.setItem(
-                        i, 2, QTableWidgetItem(f"{cavity['physical_area']:.4f}")
+                except Exception as e:
+                    print("")
+            else:
+                peak_x = [pos[0] if isinstance(pos, tuple) else pos[0] for pos in self.barycenters]
+                peak_y = [pos[1] if isinstance(pos, tuple) else pos[1] for pos in self.barycenters]
+                foundation_bounds = [
+                    min(peak_x) - 100, max(peak_x) + 100,
+                    min(peak_y) - 100, max(peak_y) + 100,
+                    base_height - 30, base_height - 5
+                ]
+
+            for i, (level_name, level_params) in enumerate(regular_levels.items()):
+                height = level_params.get('height', 30.0)
+                width = level_params.get('width', 80.0)
+                angle = level_params.get('angle', 60.0)
+                
+                start_idx = i * peaks_per_level
+                end_idx = min((i + 1) * peaks_per_level, len(self.barycenters))
+                
+                if i == len(regular_levels) - 1:
+                    end_idx = len(self.barycenters)
+                
+                level_peaks = self.barycenters[start_idx:end_idx]
+                
+                for pos in level_peaks:
+                    if isinstance(pos, tuple):
+                        x_pos, y_pos = pos
+                    else:
+                        x_pos, y_pos = pos[0], pos[1]
+                    
+                    all_peaks_data.append({
+                        'x_pos': x_pos,
+                        'y_pos': y_pos,
+                        'height': height,
+                        'width': width,
+                        'level': level_name
+                    })
+
+            ridge_meshes = []
+            if median_levels and all_peaks_data and foundation_bounds:
+                first_median = list(median_levels.values())[0]
+                ridge_meshes = self.create_elevated_ridge_mesh(first_median, base_height, all_peaks_data, foundation_bounds)
+
+                for i, (ridge_type, ridge_mesh) in enumerate(ridge_meshes):
+                    if ridge_mesh is not None:
+                        try:
+                            mesh_name = f"ridge_{ridge_type}_{i}"
+                            self.reconstruction_plotter.add_mesh(
+                                ridge_mesh,
+                                name=mesh_name,
+                                color='lightgray',
+                                opacity=1.0,
+                                lighting=False,
+                                show_edges=True
+                            )
+                        except Exception as e:
+                            print(" ")
+
+            for i, (level_name, level_params) in enumerate(regular_levels.items()):
+                height = level_params.get('height', 30.0)
+                width = level_params.get('width', 80.0)
+                angle = level_params.get('angle', 60.0)
+                
+                start_idx = i * peaks_per_level
+                end_idx = min((i + 1) * peaks_per_level, len(self.barycenters))
+                
+                if i == len(regular_levels) - 1:
+                    end_idx = len(self.barycenters)
+                
+                level_peaks = self.barycenters[start_idx:end_idx]
+                
+                for j, pos in enumerate(level_peaks):
+                    if isinstance(pos, tuple):
+                        x_pos, y_pos = pos
+                    else:
+                        x_pos, y_pos = pos[0], pos[1]
+
+                    peak_mesh = self.create_pyvista_peak_mesh(
+                        x_pos, y_pos, height, width, angle, base_height
                     )
-                    cavity_table.setItem(
-                        i, 3, QTableWidgetItem(f"{cavity['average_depth']:.4f}")
-                    )
-                    cavity_table.setItem(
-                        i, 4, QTableWidgetItem(f"{cavity['max_depth']:.4f}")
-                    )
-                    cavity_table.setItem(
-                        i, 5, QTableWidgetItem(f"{cavity['width']:.4f}")
-                    )
-                    cavity_table.setItem(
-                        i, 6, QTableWidgetItem(f"{cavity['height']:.4f}")
-                    )
-                    cavity_table.setItem(
-                        i, 7, QTableWidgetItem(f"{cavity['volume']:.4f}")
-                    )
+                    
+                    if peak_mesh is not None:
+                        mesh_name = f"peak_{i}_{j}"
+                        try:
+                            self.reconstruction_plotter.add_mesh(
+                                peak_mesh, 
+                                name=mesh_name,
+                                color='lightgray', 
+                                show_edges=True, 
+                                opacity=1.0,  
+                                lighting=False
+                            )
+                            mesh_count += 1
+                        except Exception as e:
+                            continue
 
-                cavity_table.resizeColumnsToContents()
-                cavity_layout.addWidget(cavity_table)
+            self.configure_reconstruction_plotter(level_averages, base_height, mesh_count, len(ridge_meshes))
 
-                # Add cavity statistics
-                if self.cavities:
-                    stats_group = QGroupBox("Cavity Statistics")
-                    stats_layout = QGridLayout()
+            try:
+                self.reconstruction_plotter.reset_camera()
+                self.reconstruction_plotter.render()
+            except Exception as e:
+                print(f"{e}")
 
-                    volumes = [c["volume"] for c in self.cavities]
-                    areas = [c["physical_area"] for c in self.cavities]
-                    depths = [c["max_depth"] for c in self.cavities]
-
-                    stats_layout.addWidget(QLabel("Total Cavities:"), 0, 0)
-                    stats_layout.addWidget(QLabel(f"{len(self.cavities)}"), 0, 1)
-
-                    stats_layout.addWidget(QLabel("Total Volume:"), 0, 2)
-                    stats_layout.addWidget(QLabel(f"{sum(volumes):.4f} mm³"), 0, 3)
-
-                    stats_layout.addWidget(QLabel("Total Area:"), 1, 0)
-                    stats_layout.addWidget(QLabel(f"{sum(areas):.4f} mm²"), 1, 1)
-
-                    stats_layout.addWidget(QLabel("Avg Max Depth:"), 1, 2)
-                    stats_layout.addWidget(QLabel(f"{np.mean(depths):.4f} mm"), 1, 3)
-
-                    stats_group.setLayout(stats_layout)
-                    cavity_layout.addWidget(stats_group)
-
-                # Add export button for cavity data
-                export_btn = QPushButton("Export Cavity Data")
-                export_btn.clicked.connect(
-                    lambda: self.export_table_to_csv(
-                        cavity_table, "cavity_analysis.csv"
-                    )
-                )
-                cavity_layout.addWidget(export_btn)
-
-                # Add cavity tab
-                tab_widget.addTab(cavity_widget, "Cavity Analysis")
-
-            # Create peak analysis tab if available
-            if self.peaks:
-                peak_widget = QWidget()
-                peak_layout = QVBoxLayout(peak_widget)
-
-                # Create table for peak analysis
-                peak_table = QTableWidget()
-                peak_table.setAlternatingRowColors(True)
-                peak_table.setRowCount(len(self.peaks))
-                peak_table.setColumnCount(4)
-                peak_table.setHorizontalHeaderLabels(
-                    ["ID", "Position (X, Y)", "Height (μm)", "Top Length (μm)"]
-                )
-
-                for i, peak in enumerate(self.peaks):
-                    position = peak["position"]
-                    peak_table.setItem(i, 0, QTableWidgetItem(str(i + 1)))
-                    peak_table.setItem(
-                        i,
-                        1,
-                        QTableWidgetItem(f"({position[0]:.2f}, {position[1]:.2f})"),
-                    )
-                    peak_table.setItem(
-                        i, 2, QTableWidgetItem(f"{peak['height']*1000:.2f}")
-                    )
-                    peak_table.setItem(
-                        i, 3, QTableWidgetItem(f"{peak['top_length']*1000:.2f}")
-                    )
-
-                peak_table.resizeColumnsToContents()
-                peak_layout.addWidget(peak_table)
-
-                # Add peak statistics
-                if self.peaks:
-                    stats_group = QGroupBox("Peak Statistics")
-                    stats_layout = QGridLayout()
-
-                    heights = [p["height"] * 1000 for p in self.peaks]  # Convert to μm
-
-                    stats_layout.addWidget(QLabel("Total Peaks:"), 0, 0)
-                    stats_layout.addWidget(QLabel(f"{len(self.peaks)}"), 0, 1)
-
-                    stats_layout.addWidget(QLabel("Mean Height:"), 0, 2)
-                    stats_layout.addWidget(QLabel(f"{np.mean(heights):.2f} μm"), 0, 3)
-
-                    stats_layout.addWidget(QLabel("Min Height:"), 1, 0)
-                    stats_layout.addWidget(QLabel(f"{np.min(heights):.2f} μm"), 1, 1)
-
-                    stats_layout.addWidget(QLabel("Max Height:"), 1, 2)
-                    stats_layout.addWidget(QLabel(f"{np.max(heights):.2f} μm"), 1, 3)
-
-                    stats_layout.addWidget(QLabel("Std Deviation:"), 2, 0)
-                    stats_layout.addWidget(QLabel(f"{np.std(heights):.2f} μm"), 2, 1)
-
-                    stats_group.setLayout(stats_layout)
-                    peak_layout.addWidget(stats_group)
-
-                # Add export button for peak data
-                export_btn = QPushButton("Export Peak Data")
-                export_btn.clicked.connect(
-                    lambda: self.export_table_to_csv(peak_table, "peak_analysis.csv")
-                )
-                peak_layout.addWidget(export_btn)
-
-                # Add peak tab
-                tab_widget.addTab(peak_widget, "Peak Analysis")
-
-            # Add tabs to layout
-            layout.addWidget(tab_widget)
-
-            # Overall export button
-            if self.cavities and self.peaks:
-                export_all_btn = QPushButton("Export All Data")
-                export_all_btn.clicked.connect(lambda: self.export_all_3d_analysis())
-                layout.addWidget(export_all_btn)
-
-            # Close button
-            close_btn = QPushButton("Close")
-            close_btn.clicked.connect(dialog.close)
-            layout.addWidget(close_btn)
-
-            dialog.setLayout(layout)
-            dialog.exec_()
-
+            total_meshes = mesh_count + len(ridge_meshes)
+            self.statusBar().showMessage(f"Reconstruction 3D : {mesh_count} pics sur {len(ridge_meshes)} lignes élevées")
+            
         except Exception as e:
-            self.statusBar().showMessage(f"Error showing 3D analysis: {str(e)}")
+            self.statusBar().showMessage(f"Erreur : {str(e)}")
+            self.update_viz_label("Analyse 2D")
+            import traceback
+            traceback.print_exc()
 
-    def export_all_3d_analysis(self):
-        """Export all 3D analysis data to CSV files"""
+    def configure_reconstruction_plotter(self, level_averages, base_height, peak_count, ridge_count):
         try:
-            directory = QFileDialog.getExistingDirectory(
-                self, "Select Directory for Export", ""
-            )
+            self.reconstruction_plotter.camera_position = 'iso'
 
-            if directory:
-                # Export cavities if available
-                if self.cavities:
-                    cavity_path = os.path.join(directory, "cavity_analysis.csv")
-                    with open(cavity_path, "w") as f:
-                        f.write(
-                            "ID,Area_Pixels,Area_mm2,Avg_Depth_mm,Max_Depth_mm,Width_mm,Height_mm,Volume_mm3\n"
-                        )
-                        for cavity in self.cavities:
-                            f.write(
-                                f"{cavity['id']},{cavity['area_pixels']},{cavity['physical_area']:.4f},"
-                                f"{cavity['average_depth']:.4f},{cavity['max_depth']:.4f},{cavity['width']:.4f},"
-                                f"{cavity['height']:.4f},{cavity['volume']:.4f}\n"
-                            )
+            self.reconstruction_plotter.background_color = 'white'
 
-                # Export peaks if available
-                if self.peaks:
-                    peaks_path = os.path.join(directory, "peak_analysis.csv")
-                    with open(peaks_path, "w") as f:
-                        f.write("ID,Position_X,Position_Y,Height_um,Top_Length_um\n")
-                        for i, peak in enumerate(self.peaks):
-                            pos = peak["position"]
-                            f.write(
-                                f"{i+1},{pos[0]:.4f},{pos[1]:.4f},{peak['height']*1000:.4f},"
-                                f"{peak['top_length']*1000:.4f}\n"
-                            )
+            self.reconstruction_plotter.enable_depth_peeling(number_of_peels=10)
 
-                self.statusBar().showMessage(
-                    f"3D analysis data exported to {directory}"
+            self.reconstruction_plotter.enable_anti_aliasing()
+
+            self.reconstruction_plotter.enable_lighting = True
+
+            light = pv.Light()
+            light.position = (1000, 1000, 1000)
+            light.focal_point = (0, 0, 0)
+            light.color = [1.0, 1.0, 1.0]
+            light.intensity = 0.8
+            
+            self.reconstruction_plotter.add_light(light)
+
+            try:
+                bounds = self.reconstruction_plotter.bounds
+                if bounds and len(bounds) == 6:
+                    x_range = bounds[1] - bounds[0]
+                    y_range = bounds[3] - bounds[2] 
+                    z_range = bounds[5] - bounds[4]
+                    
+                    padding_x = x_range * 0.05
+                    padding_y = y_range * 0.05
+                    padding_z = z_range * 0.05
+
+                    padded_bounds = [
+                        bounds[0] - padding_x,  # x_min
+                        bounds[1] + padding_x,  # x_max
+                        bounds[2] - padding_y,  # y_min
+                        bounds[3] + padding_y,  # y_max
+                        bounds[4] - padding_z,  # z_min
+                        bounds[5] + padding_z   # z_max
+                    ]
+
+                    corners = [
+                        [padded_bounds[0], padded_bounds[2], padded_bounds[4]],  
+                        [padded_bounds[1], padded_bounds[3], padded_bounds[5]]  
+                    ]
+                    invisible_mesh = pv.PolyData(corners)
+                    self.reconstruction_plotter.add_mesh(
+                        invisible_mesh, 
+                        name="invisible_bounds",
+                        opacity=0.0,  
+                        pickable=False
+                    )
+
+                self.reconstruction_plotter.show_bounds(
+                    grid=False,
+                    ticks='outside',
+                    n_xlabels=3,
+                    n_ylabels=3,
+                    n_zlabels=3,
+                    xtitle='X (μm)',
+                    ytitle='Y (μm)',
+                    ztitle='Z (μm)',
+                    use_2d=False,
+                    font_size=16,
+                    color='black'
                 )
+
+            except Exception as e:
+                print(f"Erreur : {e}")
+
+            self.reconstruction_plotter.reset_camera()
+
+            self.reconstruction_plotter.render()
+            
         except Exception as e:
-            QMessageBox.critical(
-                self, "Export Error", f"Error exporting data: {str(e)}"
-            )
+            print(f"Erreur : {e}")
 
-    def detect_peaks_and_base(self):
-        """Get peak detection data for PeakAnalysisDialog"""
-        # This method is called by the PeakAnalysisDialog class
+    def reset_viz_label_on_other_actions(self):
+        self.update_viz_label("Analyse 2D")
+        
+        if hasattr(self, 'reconstruction_plotter'):
+            try:
+                self.reconstruction_plotter.clear()
+                self.reconstruction_plotter.close()
+                del self.reconstruction_plotter
+            except:
+                pass
 
-        if not self.peaks:
-            self.detect_3d_peaks()
+        if hasattr(self, 'canvas'):
+            self.canvas.show()
+            self.canvas.setVisible(True)
 
-        return {
-            "peaks": self.peaks,
-            "base_height": (
-                np.percentile(self.points[:, 2], 5) if self.points is not None else 0
-            ),
-        }
+            layout = self.canvas.parent().layout()
+            if layout and layout.indexOf(self.canvas) == -1:
+                layout.addWidget(self.canvas, stretch=1)
 
+    def update_viz_label(self, text):
+        for widget in self.findChildren(QLabel):
+            if widget.text() in ["Analyse 2D", "Reconstruction 3D"]:
+                widget.setText(text)
+                break
 
-# Main application entry point
 if __name__ == "__main__":
     import os
 
     app = QApplication(sys.argv)
 
-    # Set application style sheet
     app.setStyleSheet(
         """
         QMainWindow, QDialog, QWidget {
@@ -5527,11 +4886,9 @@ if __name__ == "__main__":
     """
     )
 
-    # Create and show the main window
     window = UnifiedInterface()
     window.show()
 
-    # Application icon
     try:
         script_dir = os.path.dirname(os.path.abspath(__file__))
         icon_path = os.path.join(script_dir, "icon.png")
