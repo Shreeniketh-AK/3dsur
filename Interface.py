@@ -3,10 +3,9 @@ import numpy as np
 import cv2
 from stl import mesh
 import re 
-from scipy.ndimage import gaussian_filter, median_filter 
-from scipy.ndimage import gaussian_filter1d, binary_erosion, binary_dilation
+from scipy.ndimage import gaussian_filter
+from scipy.ndimage import gaussian_filter1d
 from scipy.ndimage import label
-from mpl_toolkits.mplot3d import Axes3D
 from PyQt5.QtWidgets import (
     QApplication,
     QMainWindow,
@@ -46,9 +45,8 @@ import math
 from scipy.signal import find_peaks
 from scipy.fft import fft, fftfreq
 from scipy.interpolate import griddata
-from sklearn.cluster import DBSCAN, KMeans
+from sklearn.cluster import DBSCAN
 from sklearn.linear_model import RANSACRegressor, LinearRegression
-import scipy.ndimage as nd
 try:
     import trimesh
     from skimage import feature
@@ -69,16 +67,15 @@ class InteractiveGridPlot:
     def setup_interactive_plot(self, ax, detected_levels, centers_x, centers_y):
         
         self.ax = ax
-
         self.line_objects.clear()
 
         x, y, z = self.main_window._get_stl_points()
         x_min, x_max = x.min(), x.max()
         y_min, y_max = y.min(), y.max()
         
-        # Tracer les niveaux Y
+        # Niveaux Y
         for i, (a, b) in enumerate(detected_levels["y_levels"]):
-            line = ax.axhline(y=b, color='blue', linewidth=2.5, picker=True, pickradius=5)
+            line = ax.axhline(y=b, color='blue', linewidth=2.5, picker=True, pickradius=5, zorder=1)
             line_info = {
                 'type': 'y_level',
                 'index': i,
@@ -89,9 +86,9 @@ class InteractiveGridPlot:
             }
             self.line_objects[line] = line_info
             
-        # # Tracer les niveaux X
+        # Niveaux X
         for i, (a, b) in enumerate(detected_levels["x_levels"]):
-            line = ax.axvline(x=b, color='green', linewidth=2.5, picker=True, pickradius=5)
+            line = ax.axvline(x=b, color='green', linewidth=2.5, picker=True, pickradius=5, zorder=1)
             line_info = {
                 'type': 'x_level',
                 'index': i,
@@ -102,39 +99,43 @@ class InteractiveGridPlot:
             }
             self.line_objects[line] = line_info
 
-        # Tracer les lignes médianes Y
-        for i, (a, b) in enumerate(detected_levels["median_y_levels"]):
-            line = ax.axhline(y=b, color='violet', linewidth=3, alpha=0.8, picker=True, pickradius=5)
-            line_info = {
-                'type': 'median_y',
-                'index': i,
-                'level_text': f"Ligne médiane Y {i+1}: A={a:.2f}, B={b:.2f}",
-                'a': a,
-                'b': b,
-                'color': 'violet'
-            }
-            self.line_objects[line] = line_info
+        # Lignes médianes uniquement si les cavités sont présentes
+        if hasattr(self.main_window, 'has_cavities') and self.main_window.has_cavities:
+            # Lignes médianes Y
+            for i, (a, b) in enumerate(detected_levels["median_y_levels"]):
+                line = ax.axhline(y=b, color='violet', linewidth=3, alpha=0.8, picker=True, pickradius=5, zorder=1)
+                line_info = {
+                    'type': 'median_y',
+                    'index': i,
+                    'level_text': f"Ligne médiane Y {i+1}: A={a:.2f}, B={b:.2f}",
+                    'a': a,
+                    'b': b,
+                    'color': 'violet'
+                }
+                self.line_objects[line] = line_info
 
-        # Tracer les lignes médianes X
-        for i, (a, b) in enumerate(detected_levels["median_x_levels"]):
-            line = ax.axvline(x=b, color='orange', linewidth=3, alpha=0.8, picker=True, pickradius=5)
-            line_info = {
-                'type': 'median_x',
-                'index': i,
-                'level_text': f"Ligne médiane X {i+1}: A={a:.2f}, B={b:.2f}",
-                'a': a,
-                'b': b,
-                'color': 'orange'
-            }
-            self.line_objects[line] = line_info
+            # Lignes médianes X
+            for i, (a, b) in enumerate(detected_levels["median_x_levels"]):
+                line = ax.axvline(x=b, color='orange', linewidth=3, alpha=0.8, picker=True, pickradius=5, zorder=1)
+                line_info = {
+                    'type': 'median_x',
+                    'index': i,
+                    'level_text': f"Ligne médiane X {i+1}: A={a:.2f}, B={b:.2f}",
+                    'a': a,
+                    'b': b,
+                    'color': 'orange'
+                }
+                self.line_objects[line] = line_info
 
-        # Tracer les barycentres des plots
         ax.scatter(
             centers_x, 
             centers_y, 
             color="red", 
             s=60, 
-            label="Barycentres de plots"
+            edgecolors='white',
+            linewidths=1.5,
+            label="Barycentres de plots",
+            zorder=5
         )
 
         self.main_window.canvas.mpl_connect('motion_notify_event', self.on_hover)
@@ -220,11 +221,13 @@ class InteractiveGridPlot:
         try:
             level_text = line_info['level_text']
             mode, a, b = self.main_window._parse_level_text(level_text)
-
+            
             axis_values, z_signal, axis_label = self.main_window._generate_signal_data(mode, a, b)
-
+            
             if len(z_signal) > 5:
                 z_signal = gaussian_filter1d(z_signal, sigma=0.5)
+
+            z_signal, axis_values = self.main_window.detect_edge_artifacts(z_signal, axis_values)
 
             ax = figure.add_subplot(111)
             ax.set_facecolor('white')
@@ -291,7 +294,7 @@ class UnifiedInterface(QMainWindow):
         self.stored_distances = {}    
         self.stored_widths = {}       
         self.stored_angles = {}       
-
+        self.has_cavities = True  
         self.setup_ui()
 
     def setup_ui(self):
@@ -327,12 +330,18 @@ class UnifiedInterface(QMainWindow):
                 background-color: #e0e0e0;
             }
             QToolButton {
-                background-color: #5a96f8;
+                background-color: #4a86e8;
                 color: white;
                 border-radius: 4px;
                 font-weight: bold;
-                text-align: left;
+                text-align: center;
                 padding: 4px;
+            }
+            QToolButton:hover {
+                background-color: #3a76d8;
+            }
+            QToolButton:pressed {
+                background-color: #2a66c8;
             }
             QToolButton::menu-indicator {
                 image: url(down_arrow.png);
@@ -358,7 +367,7 @@ class UnifiedInterface(QMainWindow):
                 background-color: #f5f5f5;
             }
             QProgressBar::chunk {
-                background-color: #4CAF50;  /* Green color */
+                background-color: #4CAF50;
                 width: 10px;
             }
             """
@@ -410,7 +419,7 @@ class UnifiedInterface(QMainWindow):
                 background-color: #f5f5f5;
             }
             QProgressBar::chunk {
-                background-color: #4CAF50;  /* Green color */
+                background-color: #4CAF50;
                 width: 10px;
             }
         """)
@@ -467,13 +476,19 @@ class UnifiedInterface(QMainWindow):
         level_layout.addWidget(self.levels_label)
         level_layout.addWidget(self.level_combo, 1) 
         main_layout.addLayout(level_layout)
+        
         dropdown_layout = QHBoxLayout()
-        dropdown_layout.setSpacing(5)
+
+        button_width = 200
+
+        dropdown_layout.addStretch()
 
         self.detect_grid_button = QPushButton("Détecter Grille", self)
         self.detect_grid_button.clicked.connect(self.detect_levels)
-        self.detect_grid_button.setFixedWidth(100)
+        self.detect_grid_button.setFixedHeight(30)
+        self.detect_grid_button.setFixedWidth(button_width)
         dropdown_layout.addWidget(self.detect_grid_button)
+        dropdown_layout.addStretch()
         
         self.interactive_grid = InteractiveGridPlot(self)
         self.signal_menu = QMenu()
@@ -495,7 +510,9 @@ class UnifiedInterface(QMainWindow):
         self.signal_button.setPopupMode(QToolButton.InstantPopup)
         self.signal_button.setMenu(self.signal_menu)
         self.signal_button.setFixedHeight(30)
+        self.signal_button.setFixedWidth(button_width)
         dropdown_layout.addWidget(self.signal_button)
+        dropdown_layout.addStretch()
 
         self.measurements_menu = QMenu()
 
@@ -520,7 +537,9 @@ class UnifiedInterface(QMainWindow):
         self.measurements_button.setPopupMode(QToolButton.InstantPopup)
         self.measurements_button.setMenu(self.measurements_menu)
         self.measurements_button.setFixedHeight(30)
+        self.measurements_button.setFixedWidth(button_width)
         dropdown_layout.addWidget(self.measurements_button)
+        dropdown_layout.addStretch()
 
         self.summary_menu = QMenu()
 
@@ -545,20 +564,17 @@ class UnifiedInterface(QMainWindow):
         self.summary_button.setPopupMode(QToolButton.InstantPopup)
         self.summary_button.setMenu(self.summary_menu)
         self.summary_button.setFixedHeight(30)
+        self.summary_button.setFixedWidth(button_width)
         dropdown_layout.addWidget(self.summary_button)
+        dropdown_layout.addStretch()
 
-        self.threed_menu = QMenu()
+        self.reconstruction_button = QPushButton("Reconstruction 3D")
+        self.reconstruction_button.clicked.connect(self.show_3d_analysis)
+        self.reconstruction_button.setFixedHeight(30)
+        self.reconstruction_button.setFixedWidth(button_width)
+        dropdown_layout.addWidget(self.reconstruction_button)
 
-        show_3d_action = QAction("Afficher l'analyse 3D", self)
-        show_3d_action.triggered.connect(self.show_3d_analysis)
-        self.threed_menu.addAction(show_3d_action)
-
-        self.threed_button = QToolButton()
-        self.threed_button.setText("Analyse 3D")
-        self.threed_button.setPopupMode(QToolButton.InstantPopup)
-        self.threed_button.setMenu(self.threed_menu)
-        self.threed_button.setFixedHeight(30)
-        dropdown_layout.addWidget(self.threed_button)
+        dropdown_layout.addStretch()
 
         main_layout.addLayout(dropdown_layout)
 
@@ -575,24 +591,38 @@ class UnifiedInterface(QMainWindow):
                 self.statusBar().showMessage(f"Chargement de {file_name}")
                 QApplication.processEvents()
 
+                # Reset previous state
+                if hasattr(self, 'has_cavities'):
+                    delattr(self, 'has_cavities')
+                if hasattr(self, 'corrected_grid'):
+                    self.corrected_grid = None
+                if hasattr(self, 'binary_grid'):
+                    self.binary_grid = None
+                if hasattr(self, 'barycenters'):
+                    self.barycenters = []
+                if hasattr(self, 'detected_levels'):
+                    self.detected_levels = []
+                
                 self._update_progress(20)
                 QApplication.processEvents()
-                
+
                 self.stl_mesh = mesh.Mesh.from_file(file_name)
 
                 self._update_progress(40)
                 QApplication.processEvents()
-                
-                self.show_projection()
 
+                self.cavity_type()
+                
                 self._update_progress(60)
                 QApplication.processEvents()
-                
-                self.plotter.clear()
-                mesh_pv = pv.read(file_name)
+
+                self.show_projection()
 
                 self._update_progress(80)
                 QApplication.processEvents()
+
+                self.plotter.clear()
+                mesh_pv = pv.read(file_name)
 
                 self.plotter.add_mesh(
                     mesh_pv,
@@ -662,6 +692,243 @@ class UnifiedInterface(QMainWindow):
             import traceback
             traceback.print_exc()
 
+    def cavity_type(self):
+        """
+        Demander à l'utilisateur si l'image contient des cavités ou non.
+        """
+        from PyQt5.QtWidgets import QMessageBox, QPushButton
+        
+        msg = QMessageBox(self)
+        msg.setWindowTitle("Type d'image")
+        msg.setText("Quel type d'image analysez-vous ?")
+        msg.setInformativeText("Choisissez le type d'image pour optimiser le traitement :")
+
+        cavity_btn = QPushButton("Avec cavités", msg)
+        no_cavity_btn = QPushButton("Sans cavités", msg)
+        
+        msg.addButton(cavity_btn, QMessageBox.AcceptRole)
+        msg.addButton(no_cavity_btn, QMessageBox.RejectRole)
+        
+        msg.setDefaultButton(cavity_btn)
+        
+        result = msg.exec_()
+        
+        if msg.clickedButton() == cavity_btn:
+            self.has_cavities = True
+            self.tilt_correction_button.setEnabled(True)
+            self.tilt_correction_button.setToolTip("Correction d'inclinaison disponible pour les images avec cavités")
+        else:
+            self.has_cavities = False
+            self.tilt_correction_button.setEnabled(False)
+            self.tilt_correction_button.setToolTip("Correction d'inclinaison désactivée pour les images sans cavités")
+        
+        return self.has_cavities
+
+    def detect_plots_without_cavities(self):
+        if self.points is None:
+            self.statusBar().showMessage("Veuillez d'abord charger un fichier STL")
+            return
+
+        try:
+            x, y, z = self.points[:, 0], self.points[:, 1], self.points[:, 2]
+            grid_size = 200  
+            self.x_grid = np.linspace(x.min(), x.max(), grid_size)
+            self.y_grid = np.linspace(y.min(), y.max(), grid_size)
+            z_grid = np.zeros((grid_size, grid_size))
+
+            for i in range(len(x)):
+                x_idx = np.searchsorted(self.x_grid, x[i]) - 1
+                y_idx = np.searchsorted(self.y_grid, y[i]) - 1
+                z_grid[x_idx, y_idx] = max(z_grid[x_idx, y_idx], z[i])
+
+            z_min, z_max = z_grid.min(), z_grid.max()
+            gray_image = ((z_grid - z_min) / (z_max - z_min) * 255).astype(np.uint8)
+
+            import cv2
+            _, binary_image = cv2.threshold(gray_image, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+            self.binary_grid = binary_image > 0 
+
+            indices = np.column_stack(np.where(binary_image > 0))
+
+            from sklearn.cluster import DBSCAN
+            dbscan = DBSCAN(eps=5, min_samples=10)
+            labels = dbscan.fit_predict(indices)
+
+            cluster_data = []
+            unique_labels = np.unique(labels)
+            
+            for label in unique_labels:
+                if label == -1:  
+                    continue
+                    
+                cluster_points = indices[labels == label]
+                barycenter = cluster_points.mean(axis=0)
+                cluster_size = len(cluster_points)
+
+                x_pos = self.x_grid[int(min(max(barycenter[0], 0), len(self.x_grid)-1))]
+                y_pos = self.y_grid[int(min(max(barycenter[1], 0), len(self.y_grid)-1))]
+                
+                cluster_data.append({
+                    'barycenter': barycenter,
+                    'size': cluster_size,
+                    'x_pos': x_pos,
+                    'y_pos': y_pos,
+                    'label': label
+                })
+
+            if not cluster_data:
+                self.barycenters = []
+                return
+
+            valid_clusters = self.filter_partial_plots(cluster_data)
+            
+            if valid_clusters:
+                self.barycenters = [(cluster['x_pos'], cluster['y_pos']) for cluster in valid_clusters]
+            else:
+                self.barycenters = []
+
+            self.figure.clear()
+            ax = self.figure.add_subplot(111)
+            ax.imshow(self.binary_grid.T, cmap="gray", origin="lower", extent=[x.min(), x.max(), y.min(), y.max()])
+
+            if self.barycenters:
+                centroid_x = [p[0] for p in self.barycenters]
+                centroid_y = [p[1] for p in self.barycenters]
+                ax.scatter(centroid_x, centroid_y, c="green", s=60, marker='x', linewidths=2.5, 
+                        label="Plots validés", zorder=5)
+
+            if len(valid_clusters) < len(cluster_data):
+                valid_labels = {cluster['label'] for cluster in valid_clusters}
+
+                filtered_clusters = [cluster for cluster in cluster_data if cluster['label'] not in valid_labels]
+                
+                if filtered_clusters:
+                    filtered_x = [cluster['x_pos'] for cluster in filtered_clusters]
+                    filtered_y = [cluster['y_pos'] for cluster in filtered_clusters]
+                    ax.scatter(filtered_x, filtered_y, c="red", s=40, marker='o', alpha=0.7,
+                            label="Plots partiels filtrés", zorder=4)
+                    ax.legend()
+                elif self.barycenters:
+                    ax.legend()
+            elif self.barycenters:
+                ax.legend()
+            
+            ax.set_title(f"Plots détectés : {len(self.barycenters)}")
+            ax.set_xlabel("X (mm)")
+            ax.set_ylabel("Y (mm)")
+            ax.grid(True, linestyle='--', alpha=0.5)
+            self.canvas.draw()
+
+        except Exception as e:
+            self.statusBar().showMessage(f"Erreur : {str(e)}")
+            import traceback
+            traceback.print_exc()
+
+    def filter_partial_plots(self, cluster_data):
+        try:
+            if len(cluster_data) < 3:
+                return cluster_data 
+
+            positions = np.array([[cluster['x_pos'], cluster['y_pos']] for cluster in cluster_data])
+            sizes = np.array([cluster['size'] for cluster in cluster_data])
+
+            tolerance = 30.0  
+
+            y_coords = positions[:, 1]
+            row_groups = self.group_by_coordinate(cluster_data, y_coords, tolerance)
+
+            x_coords = positions[:, 0]
+            col_groups = self.group_by_coordinate(cluster_data, x_coords, tolerance)
+
+            partial_plot_indices = set()
+
+            for row_clusters in row_groups:
+                if len(row_clusters) >= 4:  
+                    row_sizes = [cluster['size'] for cluster in row_clusters]
+                    outlier_indices = self.find_size_outliers(row_clusters, row_sizes)
+                    partial_plot_indices.update(outlier_indices)
+
+            for col_clusters in col_groups:
+                if len(col_clusters) >= 4:  
+                    col_sizes = [cluster['size'] for cluster in col_clusters]
+                    outlier_indices = self.find_size_outliers(col_clusters, col_sizes)
+                    partial_plot_indices.update(outlier_indices)
+
+            valid_clusters = []
+            for i, cluster in enumerate(cluster_data):
+                if cluster['label'] not in partial_plot_indices:
+                    valid_clusters.append(cluster)
+            return valid_clusters
+            
+        except Exception as e:
+            print(f"Erreur : {e}")
+            return cluster_data  
+        
+    def group_by_coordinate(self, cluster_data, coordinates, tolerance):
+        try:
+            groups = []
+            used_indices = set()
+            
+            for i, coord in enumerate(coordinates):
+                if i in used_indices:
+                    continue
+
+                group = []
+                for j, other_coord in enumerate(coordinates):
+                    if abs(coord - other_coord) <= tolerance:
+                        group.append(cluster_data[j])
+                        used_indices.add(j)
+                
+                if group:
+                    groups.append(group)
+            
+            return groups
+            
+        except Exception as e:
+            print(f"Erreur : {e}")
+            return []
+
+    def find_size_outliers(self, clusters, sizes):
+        try:
+            if len(sizes) < 4:  
+                return set()
+            
+            sizes_array = np.array(sizes)
+
+            median_size = np.median(sizes_array)
+            mean_size = np.mean(sizes_array)
+            std_size = np.std(sizes_array)
+            q75 = np.percentile(sizes_array, 75)
+            q25 = np.percentile(sizes_array, 25)
+            iqr = q75 - q25
+
+            if iqr > 0 and std_size > 0:
+                iqr_threshold = q25 - 1.5 * iqr  
+                size_threshold = median_size * 0.4 
+                std_threshold = mean_size - 2.5 * std_size  
+
+                final_threshold = min(iqr_threshold, size_threshold, std_threshold)
+
+                size_ratio = np.min(sizes_array) / median_size
+                if size_ratio > 0.5: 
+                    return set()
+                    
+            else:
+                final_threshold = median_size * 0.3 
+
+            outlier_labels = set()
+            for i, size in enumerate(sizes):
+                if size < final_threshold:
+                    larger_plots = sum(1 for s in sizes if s > size * 1.8) 
+                    if larger_plots >= len(sizes) * 0.6:  
+                        outlier_labels.add(clusters[i]['label'])
+            
+            return outlier_labels
+            
+        except Exception as e:
+            print(f"Erreur : {e}")
+            return set()
+
     def show_projection(self):
         """Afficher une projection 2D avec détection automatique des pics et filtrage de la base"""
         self.reset_viz_label_on_other_actions()
@@ -683,10 +950,8 @@ class UnifiedInterface(QMainWindow):
             y_idx = np.clip(np.searchsorted(y_grid, y[i]) - 1, 0, 399)
             z_grid[x_idx, y_idx] = max(z_grid[x_idx, y_idx], z[i])
 
-        # Appliquer un léger filtre gaussien pour réduire le bruit
         z_grid_smoothed = gaussian_filter(z_grid, sigma=0.8)
-        
-        # Détection automatique de la base
+
         z_values = z_grid_smoothed.flatten()
         hist, bin_edges = np.histogram(z_values, bins=50)
         base_index = np.argmax(hist)
@@ -902,7 +1167,7 @@ class UnifiedInterface(QMainWindow):
             QTimer.singleShot(1000, lambda: self._update_progress(0))
 
             depth_range_um = (depth_max - depth_min) * 1000 
-            self.statusBar().showMessage(f"Carte des profondeurs générée avec {num_cavities} cavités distinctes (variation: {depth_range_um:.2f} µm)")
+            self.statusBar().showMessage(f"Carte des profondeurs générée avec {num_cavities} cavités distinctes")
             
         except Exception as e:
             self.statusBar().showMessage(f"Erreur : {str(e)}")
@@ -1257,6 +1522,13 @@ class UnifiedInterface(QMainWindow):
 
     def detect_plots_from_heatmap(self):
         """Detecter les plots à partir de la carte de chaleur"""
+        if not hasattr(self, 'has_cavities'):
+            self.cavity_type()
+        
+        if not self.has_cavities:
+            self.detect_plots_without_cavities()
+            return
+
         self.reset_viz_label_on_other_actions()
         try:
             if hasattr(self, 'corrected_grid') and self.corrected_grid is not None:
@@ -1424,126 +1696,104 @@ class UnifiedInterface(QMainWindow):
                 barycenters.append((x_pos, y_pos))
         
         return barycenters
-    
+
     def detect_levels(self):
-        """Detecter les niveaux de la grille"""
-        from matplotlib.lines import Line2D 
-        
         self.reset_viz_label_on_other_actions()
+        
         if self.binary_grid is None or self.points is None:
             self.statusBar().showMessage("Erreur : Grille binaire ou points manquants.")
             return
 
         if not hasattr(self, "barycenters") or not self.barycenters:
-            self.statusBar().showMessage(
-                "Aucun barycentre détecté. Veuillez d'abord exécuter la détection de plots."
-            )
+            self.statusBar().showMessage("Aucun barycentre détecté. Veuillez d'abord exécuter la détection de plots.")
             return
 
         self._update_progress(0, " %p%")
 
         try:
             if len(self.barycenters) > 0 and isinstance(self.barycenters[0], tuple):
-                centers_x = [p[0] for p in self.barycenters]
-                centers_y = [p[1] for p in self.barycenters]
+                x_coords = [p[0] for p in self.barycenters]
+                y_coords = [p[1] for p in self.barycenters]
             elif len(self.barycenters) > 0 and isinstance(self.barycenters[0], np.ndarray):
-                centers_x = [p[0] for p in self.barycenters]
-                centers_y = [p[1] for p in self.barycenters]
+                x_coords = [p[0] for p in self.barycenters]
+                y_coords = [p[1] for p in self.barycenters]
             else:
                 self.statusBar().showMessage("Format de barycentre non valide.")
-                self._update_progress(100)
-                QTimer.singleShot(1000, lambda: self._update_progress(0))
                 return
 
-            print(f"Traitement des {len(centers_x)} barycentres pour la détection de grille")
             self._update_progress(20)
 
-            def cluster_coordinates(coords, tolerance=0.005): 
+            def cluster_close_coordinates(coords, min_distance=10.0):
                 if not coords:
                     return []
-
-                sorted_coords = sorted(coords)
-
-                clusters = [[sorted_coords[0]]]
-
-                for coord in sorted_coords[1:]:
-                    if abs(coord - clusters[-1][-1]) < tolerance:
-                        clusters[-1].append(coord)
-                    else:
-                        clusters.append([coord])
-
-                cluster_centers = [sum(cluster) / len(cluster) for cluster in clusters]
+                    
+                coords = np.array(sorted(coords))
+                clusters = []
                 
-                return cluster_centers
+                for coord in coords:
+                    assigned = False
+                    for i, cluster in enumerate(clusters):
+                        if abs(coord - cluster) <= min_distance:
+                            clusters[i] = cluster  
+                            assigned = True
+                            break
+                    
+                    if not assigned:
+                        clusters.append(coord)
+                
+                return sorted(clusters)
 
-            unique_x = cluster_coordinates(centers_x)
-            unique_y = cluster_coordinates(centers_y)
-            
+            unique_x_positions = cluster_close_coordinates(x_coords, min_distance=10.0)
+            unique_y_positions = cluster_close_coordinates(y_coords, min_distance=10.0)
+
             self._update_progress(40)
 
-            y_levels = []  
-            x_levels = []  
-            
-            # Pour chaque coordonnée Y unique, créer une ligne horizontale (y = ax + b)
-            for y_coord in unique_y:
-                y_levels.append((0, y_coord))
-            
-            # Pour chaque coordonnée X unique, créer une ligne verticale (x = ay + b)
-            for x_coord in unique_x:
-                x_levels.append((0, x_coord))
+            y_levels = [(0, y_pos) for y_pos in unique_y_positions]
+            x_levels = [(0, x_pos) for x_pos in unique_x_positions]
 
-            # Les lignes medianes sont les lignes des murs des cavités
             median_y_levels = []
             median_x_levels = []
-
-            if len(unique_y) > 1:
-                for i in range(len(unique_y) - 1):
-                    middle_y = (unique_y[i] + unique_y[i + 1]) / 2
-                    median_y_levels.append((0, middle_y))
-
-            if len(unique_x) > 1:
-                for i in range(len(unique_x) - 1):
-                    middle_x = (unique_x[i] + unique_x[i + 1]) / 2
-                    median_x_levels.append((0, middle_x))
             
-            self._update_progress(60)
+            if hasattr(self, 'has_cavities') and self.has_cavities:
+                for i in range(len(unique_y_positions) - 1):
+                    median_y = (unique_y_positions[i] + unique_y_positions[i + 1]) / 2
+                    median_y_levels.append((0, median_y))
+                    
+                for i in range(len(unique_x_positions) - 1):
+                    median_x = (unique_x_positions[i] + unique_x_positions[i + 1]) / 2
+                    median_x_levels.append((0, median_x))
 
             self.detected_levels = {
-                "y_levels": y_levels, 
+                "y_levels": y_levels,
                 "x_levels": x_levels,
                 "median_y_levels": median_y_levels,
                 "median_x_levels": median_x_levels
             }
 
+            self._update_progress(60)
+
             self.level_combo.clear()
             
-            # Niveaux Y en bleu
             for i, (a, b) in enumerate(y_levels):
                 level_text = f"Ligne en Y {i+1}: A={a:.2f}, B={b:.2f}"
                 self.level_combo.addItem(level_text)
-                item_index = self.level_combo.count() - 1
-                self.level_combo.setItemData(item_index, QColor(0, 0, 255), Qt.ForegroundRole)
+                self.level_combo.setItemData(self.level_combo.count() - 1, QColor(0, 0, 255), Qt.ForegroundRole)
             
-            # Lignes médianes Y en rose
-            for i, (a, b) in enumerate(median_y_levels):
-                level_text = f"Ligne médiane Y {i+1}: A={a:.2f}, B={b:.2f}"
-                self.level_combo.addItem(level_text)
-                item_index = self.level_combo.count() - 1
-                self.level_combo.setItemData(item_index, QColor(238, 130, 238), Qt.ForegroundRole)
-            
-            # Niveaux X en vert  
             for i, (a, b) in enumerate(x_levels):
                 level_text = f"Ligne en X {i+1}: A={a:.2f}, B={b:.2f}"
                 self.level_combo.addItem(level_text)
-                item_index = self.level_combo.count() - 1
-                self.level_combo.setItemData(item_index, QColor(0, 128, 0), Qt.ForegroundRole)
+                self.level_combo.setItemData(self.level_combo.count() - 1, QColor(0, 128, 0), Qt.ForegroundRole)
             
-            # Lignes médianes X en orange
-            for i, (a, b) in enumerate(median_x_levels):
-                level_text = f"Ligne médiane X {i+1}: A={a:.2f}, B={b:.2f}"
-                self.level_combo.addItem(level_text)
-                item_index = self.level_combo.count() - 1
-                self.level_combo.setItemData(item_index, QColor(255, 165, 0), Qt.ForegroundRole)
+            if hasattr(self, 'has_cavities') and self.has_cavities:
+                for i, (a, b) in enumerate(median_y_levels):
+                    level_text = f"Ligne médiane Y {i+1}: A={a:.2f}, B={b:.2f}"
+                    self.level_combo.addItem(level_text)
+                    self.level_combo.setItemData(self.level_combo.count() - 1, QColor(238, 130, 238), Qt.ForegroundRole)
+                    
+                for i, (a, b) in enumerate(median_x_levels):
+                    level_text = f"Ligne médiane X {i+1}: A={a:.2f}, B={b:.2f}"
+                    self.level_combo.addItem(level_text)
+                    self.level_combo.setItemData(self.level_combo.count() - 1, QColor(255, 165, 0), Qt.ForegroundRole)
 
             self._update_progress(80)
 
@@ -1553,40 +1803,97 @@ class UnifiedInterface(QMainWindow):
             self.figure.patch.set_facecolor('black')
 
             x, y, z = self._get_stl_points()
-            x_min, x_max = x.min(), x.max()
-            y_min, y_max = y.min(), y.max()
+            ax.set_xlim(x.min(), x.max())
+            ax.set_ylim(y.min(), y.max())
+            ax.set_axisbelow(True)
 
-            ax.set_xlim(x_min, x_max)
-            ax.set_ylim(y_min, y_max)
+            self.interactive_grid = InteractiveGridPlot(self)
+            self.interactive_grid.ax = ax
+            self.interactive_grid.line_objects.clear()
 
-            self.interactive_grid.setup_interactive_plot(ax, self.detected_levels, centers_x, centers_y)
+            lines_drawn = 0
 
-            ax.set_title(
-                "Grille détectée",
-                fontsize=14,
-                fontweight="bold",
-                color="white"
-            )
+            for i, (a, b) in enumerate(y_levels):
+                line = ax.axhline(y=b, color='blue', linewidth=2.5, picker=True, pickradius=5, zorder=1)
+                line_info = {
+                    'type': 'y_level',
+                    'index': i,
+                    'level_text': f"Ligne en Y {i+1}: A={a:.2f}, B={b:.2f}",
+                    'a': a,
+                    'b': b,
+                    'color': 'blue'
+                }
+                self.interactive_grid.line_objects[line] = line_info
+                lines_drawn += 1
+
+            for i, (a, b) in enumerate(x_levels):
+                line = ax.axvline(x=b, color='green', linewidth=2.5, picker=True, pickradius=5, zorder=1)
+                line_info = {
+                    'type': 'x_level',
+                    'index': i,
+                    'level_text': f"Ligne en X {i+1}: A={a:.2f}, B={b:.2f}",
+                    'a': a,
+                    'b': b,
+                    'color': 'green'
+                }
+                self.interactive_grid.line_objects[line] = line_info
+                lines_drawn += 1
+
+            if hasattr(self, 'has_cavities') and self.has_cavities:
+                for i, (a, b) in enumerate(median_y_levels):
+                    line = ax.axhline(y=b, color='violet', linewidth=3, alpha=0.8, picker=True, pickradius=5, zorder=1)
+                    line_info = {
+                        'type': 'median_y',
+                        'index': i,
+                        'level_text': f"Ligne médiane Y {i+1}: A={a:.2f}, B={b:.2f}",
+                        'a': a,
+                        'b': b,
+                        'color': 'violet'
+                    }
+                    self.interactive_grid.line_objects[line] = line_info
+                    lines_drawn += 1
+
+                for i, (a, b) in enumerate(median_x_levels):
+                    line = ax.axvline(x=b, color='orange', linewidth=3, alpha=0.8, picker=True, pickradius=5, zorder=1)
+                    line_info = {
+                        'type': 'median_x',
+                        'index': i,
+                        'level_text': f"Ligne médiane X {i+1}: A={a:.2f}, B={b:.2f}",
+                        'a': a,
+                        'b': b,
+                        'color': 'orange'
+                    }
+                    self.interactive_grid.line_objects[line] = line_info
+                    lines_drawn += 1
+
+            ax.scatter(x_coords, y_coords, color="red", s=60, edgecolors='white', 
+                    linewidths=1.5, label="Barycentres de plots", zorder=5)
+
+            self.canvas.mpl_connect('motion_notify_event', self.interactive_grid.on_hover)
+            self.canvas.mpl_connect('button_press_event', self.interactive_grid.on_click)
+
+            ax.set_title("Grille détectée", fontsize=14, fontweight="bold", color="white")
             ax.set_xlabel("X (μm)", fontsize=12, color="white")
             ax.set_ylabel("Y (μm)", fontsize=12, color="white")
             ax.tick_params(colors="white")
 
             legend_elements = [
-                Line2D(
-                    [0],
-                    [0],
-                    color="red",
-                    marker="o",
-                    linestyle="",
-                    markersize=10,
-                    markeredgecolor='white',
-                    label="Barycentres de plots",
-                ),
+                Line2D([0], [0], color="red", marker="o", linestyle="", markersize=10,
+                    markeredgecolor='white', label="Barycentres de plots"),
                 Line2D([0], [0], color="blue", linestyle="-", linewidth=2.5, label="Niveaux Y (bleu)"),
                 Line2D([0], [0], color="green", linestyle="-", linewidth=2.5, label="Niveaux X (vert)"),
-                Line2D([0], [0], color="violet", linestyle="-", linewidth=3, label="Lignes médianes Y (rose)"),
-                Line2D([0], [0], color="orange", linestyle="-", linewidth=3, label="Lignes médianes X (orange)"),
             ]
+            
+            if hasattr(self, 'has_cavities') and self.has_cavities:
+                if median_y_levels:
+                    legend_elements.append(
+                        Line2D([0], [0], color="violet", linestyle="-", linewidth=3, label="Médianes Y")
+                    )
+                if median_x_levels:
+                    legend_elements.append(
+                        Line2D([0], [0], color="orange", linestyle="-", linewidth=3, label="Médianes X")
+                    )
+
             legend = ax.legend(handles=legend_elements, loc="upper right", framealpha=0.9)
             for text in legend.get_texts():
                 text.set_color("black")
@@ -1596,10 +1903,11 @@ class UnifiedInterface(QMainWindow):
             QTimer.singleShot(1000, lambda: self._update_progress(0))
 
             total_lines = len(y_levels) + len(x_levels) + len(median_y_levels) + len(median_x_levels)
-            self.statusBar().showMessage(
-                f"{len(y_levels)} niveaux Y, {len(x_levels)} niveaux X, "
-                f"{len(median_y_levels)} médianes Y, {len(median_x_levels)} médianes X détectés"
-            )
+            median_text = ""
+            if hasattr(self, 'has_cavities') and self.has_cavities and (median_y_levels or median_x_levels):
+                median_text = f", {len(median_y_levels)} médianes Y, {len(median_x_levels)} médianes X"
+
+            self.statusBar().showMessage(f"{len(y_levels)} niveaux Y, {len(x_levels)} niveaux X{median_text} détectés")
 
         except Exception as e:
             self._update_progress(100)
@@ -2451,29 +2759,6 @@ class UnifiedInterface(QMainWindow):
             self.statusBar().showMessage(f"Erreur : {str(e)}")
             import traceback
             traceback.print_exc()
-
-    def find_right_base(self, signal, gradient, peak_idx, baseline_z, height_above_baseline):
-        try:
-            search_start = peak_idx
-            search_end = min(len(signal) - 1, peak_idx + 50)
-
-            gradient_threshold = np.std(gradient) * 0.3
-            
-            for i in range(peak_idx + 1, search_end):
-                if abs(gradient[i]) < gradient_threshold and signal[i] < baseline_z + height_above_baseline * 0.3:
-                    return i
-
-            height_threshold = baseline_z + height_above_baseline * 0.2
-            
-            for i in range(peak_idx + 1, search_end):
-                if signal[i] <= height_threshold:
-                    return i
-
-            return min(search_end, peak_idx + 20)
-            
-        except Exception as e:
-            print(f"Erreur : {e}")
-            return min(len(signal) - 1, peak_idx + 20)
             
     def calculate_widths(self):
         self.reset_viz_label_on_other_actions()
@@ -2921,38 +3206,6 @@ class UnifiedInterface(QMainWindow):
                 
         except Exception as e:
             return list(range(peak_idx + 1, min(len(signal), peak_idx + 11)))
-
-    def find_steepest_section(self, gradient, candidate_points, ascending=True):
-        try:
-            if len(candidate_points) < 3:
-                return candidate_points
-
-            window_sizes = [5, 7, 10]
-            best_section = candidate_points
-            best_slope = 0
-            
-            for window_size in window_sizes:
-                if len(candidate_points) < window_size:
-                    continue
-                    
-                for start_idx in range(len(candidate_points) - window_size + 1):
-                    section = candidate_points[start_idx:start_idx + window_size]
-                    avg_gradient = np.mean([gradient[i] for i in section])
-
-                    if ascending:
-                        if avg_gradient > best_slope:
-                            best_slope = avg_gradient
-                            best_section = section
-                    else:
-                        if avg_gradient < best_slope: 
-                            best_slope = avg_gradient
-                            best_section = section
-            
-            return best_section
-            
-        except Exception as e:
-            print(f"Erreur : {e}")
-            return candidate_points
 
     def detect_edge_artifacts(self, signal, axis):
         """Détecter et supprimer les artefacts de bord des signaux"""
@@ -3829,7 +4082,6 @@ class UnifiedInterface(QMainWindow):
             start_row += 1
 
     def _get_stl_points(self):
-        """Centralized STL point extraction"""
         if hasattr(self, 'stl_mesh') and self.stl_mesh is not None:
             vertices = self.stl_mesh.points.reshape(-1, 3)
             return vertices[:, 0] * 1000, vertices[:, 1] * 1000, vertices[:, 2] * 1000
@@ -3838,13 +4090,11 @@ class UnifiedInterface(QMainWindow):
         return None, None, None
 
     def _create_standard_grid(self, x, y, grid_size=400):
-        """Standardized grid creation"""
         x_grid = np.linspace(x.min(), x.max(), grid_size)
         y_grid = np.linspace(y.min(), y.max(), grid_size)
         return x_grid, y_grid
 
     def _update_progress(self, value, text=None):
-        """Centralized progress bar updates"""
         self.progress_bar.setValue(value)
         if text:
             self.progress_bar.setFormat(text)
@@ -3853,7 +4103,6 @@ class UnifiedInterface(QMainWindow):
         QApplication.processEvents()
 
     def _parse_level_text(self, level_text):
-        """Parse level text into components"""
         if "médiane" in level_text.lower():
             if "médiane Y" in level_text:
                 mode = "Y"
@@ -3882,14 +4131,12 @@ class UnifiedInterface(QMainWindow):
         return mode, a, b
 
     def _generate_signal_data(self, mode, a, b):
-        """Centralized signal data generation"""
         if hasattr(self, 'corrected_grid') and self.corrected_grid is not None and hasattr(self, 'x_grid') and hasattr(self, 'y_grid'):
             return self._generate_signal_from_corrected_grid(mode, a, b)
         else:
             return self._generate_signal_from_stl(mode, a, b)
 
     def _generate_signal_from_corrected_grid(self, mode, a, b):
-        """Generate signal from corrected grid"""
         corrected_grid = self.corrected_grid
         x_grid = self.x_grid
         y_grid = self.y_grid
@@ -3928,7 +4175,6 @@ class UnifiedInterface(QMainWindow):
         return axis_values, original_signal, axis_label
 
     def _generate_signal_from_stl(self, mode, a, b):
-        """Generate signal from STL data"""
         x, y, z = self._get_stl_points()
         if x is None:
             raise ValueError("Aucune donnée STL disponible")
@@ -3962,7 +4208,6 @@ class UnifiedInterface(QMainWindow):
         return axis_values, original_signal, axis_label
 
     def _bin_signal_data(self, coord_values, z_values, bin_size):
-        """Bin signal data"""
         coord_min, coord_max = coord_values.min(), coord_values.max()
         num_bins = int((coord_max - coord_min) / bin_size) + 1
         
@@ -3982,7 +4227,6 @@ class UnifiedInterface(QMainWindow):
         return np.array(bin_coords), np.array(bin_z)
 
     def _detect_peaks_in_signal(self, filtered_signal, axis_values):
-        """Centralized peak detection"""
         signal_range = np.max(filtered_signal) - np.min(filtered_signal)
         signal_std = np.std(filtered_signal)
         signal_mean = np.mean(filtered_signal)
@@ -4029,7 +4273,6 @@ class UnifiedInterface(QMainWindow):
             return filtered_peaks
 
     def _show_measurement_dialog(self, title, data, headers, measurement_type, export_filename):
-        """Shared dialog creation for all measurement types"""
         dialog = QDialog(self)
         dialog.setWindowTitle(title)
         dialog.setGeometry(200, 150, 900, 600)
